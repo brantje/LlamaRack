@@ -27,6 +27,9 @@ The format is based on Keep a Changelog and releases follow Semantic Versioning.
 
 ### Fixed
 
+- Memory estimates and placement for MoE and hybrid-attention models now come from the GGUF tensor layout instead of the file size. Embedding tables that llama.cpp keeps in system RAM are no longer counted as VRAM, KV cache is sized only for attention layers (sliding-window and recurrent layers included), and multi-GPU tensor splits are sized from per-layer bytes. A Qwen4-35B-A3B instance at 256k context on two 16 GB GPUs now keeps most experts on the GPUs instead of falling back to `--cpu-moe`.
+- MoE generation-speed estimates count only the active routed experts.
+- The default per-GPU VRAM reserve is now 1 GiB.
 - Startup no longer treats a world-writable Docker bind-mounted config directory (`0777`, no sticky bit) as a shared path like `/tmp`; those dedicated volumes are tightened to `0700` as intended ([#135](https://github.com/brantje/LlamaRack/issues/135)).
 - Bind-mounted data directories the process cannot `chmod` (GitHub Actions smoke volumes owned by the host user) no longer fail startup; SQLite files are still restricted to `0600`.
 - Release-container runtime resolution no longer spends a 10-minute retry budget on llama.cpp GitHub stable tags that GHCR has not published.

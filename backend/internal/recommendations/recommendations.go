@@ -14,7 +14,7 @@ import (
 const (
 	mib                = int64(1024 * 1024)
 	defaultContext     = 4096
-	defaultVRAMReserve = 512 * mib
+	defaultVRAMReserve = 1024 * mib // matches the scheduler reserve and llama.cpp --fit-target
 	defaultRAMReserve  = 1024 * mib
 )
 
@@ -29,6 +29,55 @@ type Metadata struct {
 	ValueLength     int64  `json:"value_length,omitempty"`
 	ExpertCount     int64  `json:"expert_count,omitempty"`
 	ExpertUsedCount int64  `json:"expert_used_count,omitempty"`
+	// FullAttentionInterval and NextNLayers size the KV cache of hybrid
+	// recurrent models when no tensor layout is available.
+	FullAttentionInterval int64 `json:"-"`
+	NextNLayers           int64 `json:"-"`
+	// Layout is the GGUF tensor layout of a local model, when it could be read.
+	Layout *ggufmeta.Layout `json:"-"`
+	// LayoutWarning explains why a local model's tensor layout is unavailable.
+	LayoutWarning string `json:"-"`
+}
+
+// SchedulerMetadata converts recommendation metadata to the scheduler's demand input.
+func (m Metadata) SchedulerMetadata() scheduler.KVMetadata {
+	return scheduler.KVMetadata{
+		Architecture: m.Architecture, ContextLength: m.ContextLength, BlockCount: m.BlockCount,
+		Embedding: m.Embedding, HeadCount: m.HeadCount, KVHeadCount: m.KVHeadCount,
+		KeyLength: m.KeyLength, ValueLength: m.ValueLength, ExpertCount: m.ExpertCount,
+		ExpertUsedCount: m.ExpertUsedCount, FullAttentionInterval: m.FullAttentionInterval,
+		NextNLayers: m.NextNLayers, Layout: m.Layout,
+	}
+}
+
+// forWeights drops a tensor layout that demand estimation would reject for a
+// model of the given weight size, and explains the fallback, so confidence,
+// warnings and plan reasons match the estimate that was made.
+func (m Metadata) forWeights(weights int64) Metadata {
+	if m.Layout == nil || scheduler.LayoutMatchesWeights(m.Layout, weights) {
+		return m
+	}
+	m.LayoutWarning = "GGUF tensor layout totals " + formatBinaryBytes(m.Layout.TensorBytes) + " but the model is " +
+		formatBinaryBytes(weights) + "; memory estimates fall back to GGUF file size."
+	m.Layout = nil
+	return m
+}
+
+// capConfidence lowers a high confidence for MoE models whose expert placement
+// had to be estimated from file size instead of the tensor layout.
+func capConfidence(value string, m Metadata) string {
+	if value == "high" && m.ExpertCount > 0 && m.Layout == nil {
+		return "medium"
+	}
+	return value
+}
+
+// metadataWarning combines a metadata read error with a tensor layout warning.
+func metadataWarning(m Metadata, err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	return m.LayoutWarning
 }
 
 type Capabilities struct {
@@ -46,7 +95,10 @@ type QuantizationInfo struct {
 }
 
 type MemoryEstimate struct {
-	WeightsBytes         int64 `json:"weights_bytes"`
+	WeightsBytes int64 `json:"weights_bytes"`
+	// HostResidentBytes are weights llama.cpp always keeps in system RAM, such
+	// as token and per-layer embedding tables. They are excluded from VRAM.
+	HostResidentBytes    int64 `json:"host_resident_bytes"`
 	KVCacheBytes         int64 `json:"kv_cache_bytes"`
 	RuntimeOverheadBytes int64 `json:"runtime_overhead_bytes"`
 	CPUOnlyRAMBytes      int64 `json:"cpu_only_ram_bytes"`
@@ -87,6 +139,7 @@ func Analyze(model models.Model, path string, snapshot hardware.Snapshot, reques
 
 func AnalyzeWithCapabilities(model models.Model, path string, snapshot hardware.Snapshot, requestedContext int64, hardwareErr error, capabilities Capabilities) Recommendation {
 	metadata, metadataErr := ReadMetadata(path)
+	metadata = metadata.forWeights(model.TotalBytes)
 	contextLength, assumed := chooseContext(requestedContext)
 	capability := int64(model.ContextLength)
 	if capability <= 0 {
@@ -97,16 +150,11 @@ func AnalyzeWithCapabilities(model models.Model, path string, snapshot hardware.
 		ModelID: model.ID, ContextLength: contextLength, ContextCapability: capability, ContextAssumed: assumed,
 		Metadata: metadata, Quantization: ExplainQuantization(model.Quantization), Memory: memory,
 	}
-	if metadataErr != nil {
-		result.MetadataWarning = metadataErr.Error()
-	}
+	result.MetadataWarning = metadataWarning(metadata, metadataErr)
 	if hardwareErr != nil {
 		result.HardwareWarning = hardwareErr.Error()
 	}
-	result.Confidence = confidence(metadata, metadataErr)
-	if metadata.ExpertCount > 0 && result.Confidence == "high" {
-		result.Confidence = "medium"
-	}
+	result.Confidence = capConfidence(confidence(metadata, metadataErr), metadata)
 	result.CPUFit = fitsRAM(snapshot.RAMAvailableBytes, memory.CPUOnlyRAMBytes)
 	classified := classifyOffloadWithCapabilities(snapshot, model.TotalBytes, contextLength, metadata, capabilities)
 	result.CurrentFit, result.Offload = classified.Fit, classified.Offload
@@ -150,25 +198,25 @@ func estimateMemory(weights, context int64, metadata Metadata) MemoryEstimate {
 	demand := scheduler.EstimateDemand(scheduler.DemandInput{
 		WeightsBytes: weights,
 		Context:      context,
-		Metadata: scheduler.KVMetadata{
-			Architecture: metadata.Architecture, ContextLength: metadata.ContextLength, BlockCount: metadata.BlockCount,
-			Embedding: metadata.Embedding, HeadCount: metadata.HeadCount, KVHeadCount: metadata.KVHeadCount,
-			KeyLength: metadata.KeyLength, ValueLength: metadata.ValueLength, ExpertCount: metadata.ExpertCount,
-		},
+		Metadata:     metadata.SchedulerMetadata(),
 	})
-	total := demand.WeightsBytes + demand.KVCacheBytes + demand.RuntimeOverheadBytes
+	// CPU-only RAM comes from a CPU placement: its runtime overhead covers every
+	// tensor, not only the weights a GPU would hold.
+	cpu := scheduler.EstimateDemand(scheduler.DemandInput{
+		WeightsBytes: weights,
+		Context:      context,
+		Metadata:     metadata.SchedulerMetadata(),
+		Options:      map[string]string{"n-gpu-layers": "0"},
+	})
 	return MemoryEstimate{
-		WeightsBytes: demand.WeightsBytes, KVCacheBytes: demand.KVCacheBytes, RuntimeOverheadBytes: demand.RuntimeOverheadBytes,
-		CPUOnlyRAMBytes: total, FullOffloadVRAMBytes: total,
+		WeightsBytes: demand.WeightsBytes, HostResidentBytes: demand.HostResidentBytes,
+		KVCacheBytes: demand.KVCacheBytes, RuntimeOverheadBytes: demand.RuntimeOverheadBytes,
+		CPUOnlyRAMBytes: cpu.HostRAMBytes, FullOffloadVRAMBytes: demand.VRAMBytes(),
 	}
 }
 
 func estimateKV(context int64, m Metadata) int64 {
-	return scheduler.EstimateDemand(scheduler.DemandInput{Context: context, Metadata: scheduler.KVMetadata{
-		Architecture: m.Architecture, ContextLength: m.ContextLength, BlockCount: m.BlockCount,
-		Embedding: m.Embedding, HeadCount: m.HeadCount, KVHeadCount: m.KVHeadCount,
-		KeyLength: m.KeyLength, ValueLength: m.ValueLength, ExpertCount: m.ExpertCount,
-	}}).KVCacheBytes
+	return scheduler.EstimateDemand(scheduler.DemandInput{Context: context, Metadata: m.SchedulerMetadata()}).KVCacheBytes
 }
 
 func recommendOffload(snapshot hardware.Snapshot, memory MemoryEstimate, metadata Metadata) (bool, Offload) {
@@ -179,8 +227,11 @@ func recommendOffloadWithCapabilities(snapshot hardware.Snapshot, memory MemoryE
 	if len(snapshot.GPUs) == 0 {
 		return false, Offload{}
 	}
+	// Input embeddings stay in system RAM in every GPU placement, so every
+	// offload below needs them to fit there too.
 	placement, _ := scheduler.PlanPlacement(snapshot, scheduler.PlacementRequest{RequiredBytes: memory.FullOffloadVRAMBytes})
-	if placement.Fits {
+	hostFits := memory.HostResidentBytes <= 0 || fitsRAM(snapshot.RAMAvailableBytes, memory.HostResidentBytes)
+	if placement.Fits && hostFits {
 		mode := "full"
 		reason := "The full model, estimated KV cache and runtime headroom fit with the scheduler VRAM reserve."
 		if len(placement.Devices) > 1 {
@@ -216,11 +267,12 @@ func recommendOffloadWithCapabilities(snapshot hardware.Snapshot, memory MemoryE
 		return false, Offload{Mode: "cpu", Reason: moeFallbackPrefix + "Current GPU headroom is too small for useful offload and available system RAM is below the conservative estimate."}
 	}
 
+	offloadable := memory.WeightsBytes - memory.HostResidentBytes
 	fixedGPU := memory.KVCacheBytes + memory.RuntimeOverheadBytes
-	if best > fixedGPU {
-		fraction := math.Min(1, float64(best-fixedGPU)/float64(memory.WeightsBytes))
+	if best > fixedGPU && offloadable > 0 {
+		fraction := math.Min(1, float64(best-fixedGPU)/float64(offloadable))
 		if fraction > 0 {
-			offloadedWeights := int64(float64(memory.WeightsBytes) * fraction)
+			offloadedWeights := int64(float64(offloadable) * fraction)
 			cpuNeeded := memory.WeightsBytes - offloadedWeights
 			if fitsRAM(snapshot.RAMAvailableBytes, cpuNeeded) {
 				layers := recommendedLayers(metadata.BlockCount, fraction)
@@ -229,10 +281,10 @@ func recommendOffloadWithCapabilities(snapshot hardware.Snapshot, memory MemoryE
 		}
 	}
 
-	if best > memory.RuntimeOverheadBytes {
-		fraction := math.Min(1, float64(best-memory.RuntimeOverheadBytes)/float64(memory.WeightsBytes))
+	if best > memory.RuntimeOverheadBytes && offloadable > 0 {
+		fraction := math.Min(1, float64(best-memory.RuntimeOverheadBytes)/float64(offloadable))
 		if fraction > 0 {
-			offloadedWeights := int64(float64(memory.WeightsBytes) * fraction)
+			offloadedWeights := int64(float64(offloadable) * fraction)
 			cpuNeeded := memory.KVCacheBytes + (memory.WeightsBytes - offloadedWeights)
 			if fitsRAM(snapshot.RAMAvailableBytes, cpuNeeded) {
 				layers := recommendedLayers(metadata.BlockCount, fraction)
@@ -298,9 +350,9 @@ func planMoEOffload(snapshot hardware.Snapshot, memory MemoryEstimate, metadata 
 	}
 	tensorSplit := moeTensorSplit(weights)
 	demand := func(blocks int64, kvOnGPU bool) (gpuNeeded, hostNeeded int64) {
-		gpuWeights, hostWeights := scheduler.MoEWeightDistribution(memory.WeightsBytes, metadata.BlockCount, blocks, metadata.ExpertCount)
+		gpuWeights, hostWeights := scheduler.MoEWeightDistribution(memory.WeightsBytes-memory.HostResidentBytes, metadata.BlockCount, blocks, metadata.ExpertCount)
 		gpuNeeded = gpuWeights + memory.RuntimeOverheadBytes
-		hostNeeded = hostWeights
+		hostNeeded = hostWeights + memory.HostResidentBytes
 		if kvOnGPU {
 			gpuNeeded += memory.KVCacheBytes
 		} else {
@@ -478,6 +530,14 @@ func ReadMetadata(path string) (Metadata, error) {
 		Architecture: d.Architecture, ContextLength: d.ContextLength, BlockCount: d.BlockCount,
 		Embedding: d.Embedding, HeadCount: d.HeadCount, KVHeadCount: d.KVHeadCount,
 		KeyLength: d.KeyLength, ValueLength: d.ValueLength,
+		FullAttentionInterval: d.FullAttentionInterval, NextNLayers: d.NextNPredictLayers,
+	}
+	if inspection.TensorCount > 0 {
+		if layout, err := ggufmeta.ReadLayout(path); err == nil {
+			metadata.Layout = layout
+		} else {
+			metadata.LayoutWarning = err.Error() + "; memory estimates fall back to GGUF file size."
+		}
 	}
 	for _, entry := range inspection.Metadata {
 		if entry.Key == d.Architecture+".expert_count" {

@@ -56,6 +56,7 @@ type Recommendation = {
     runtime_overhead_bytes: number
     cpu_only_ram_bytes: number
     full_offload_vram_bytes: number
+    host_resident_bytes?: number
   }
   current_fit: boolean
   total_hardware_fit: boolean

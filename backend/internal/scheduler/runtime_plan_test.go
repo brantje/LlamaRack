@@ -298,7 +298,7 @@ func TestPlanRuntimeExplicitLayersCanStillMoveKV(t *testing.T) {
 	plan, err := PlanRuntime(RuntimePlanRequest{
 		Snapshot: hardware.Snapshot{
 			RAMTotalBytes: 64 * gib, RAMAvailableBytes: 48 * gib,
-			GPUs: []hardware.GPU{{ID: "CUDA0", FreeBytes: 5 * gib}},
+			GPUs: []hardware.GPU{{ID: "CUDA0", FreeBytes: 6 * gib}},
 		},
 		Demand: DemandInput{
 			WeightsBytes: 8 * gib, Context: 32768,
@@ -443,7 +443,8 @@ func denseHybridRegressionRequest() RuntimePlanRequest {
 				BlockCount: 65, Embedding: 8192, HeadCount: 32, KVHeadCount: 4,
 			},
 		},
-		Placement:            PlacementRequest{Mode: "auto"},
+		// Pinned to the 512 MiB per-GPU reserve the #226 report was measured with.
+		Placement:            PlacementRequest{Mode: "auto", ReserveBytes: 512 * 1024 * 1024},
 		AllowSystemSpillover: true,
 		Capabilities:         RuntimeCapabilities{GPULayers: true, NoKVOffload: true},
 	}

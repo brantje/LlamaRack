@@ -76,7 +76,7 @@ func TestAnalyzeDiscoverFitStatesAndUnknowns(t *testing.T) {
 	metadata := Metadata{Architecture: "llama", ContextLength: 32768, BlockCount: 32, Embedding: 4096, HeadCount: 32, KVHeadCount: 8}
 	input := []ArtifactInput{{ID: "q4", Quantization: "Q4_K_M", WeightsBytes: 4 * gib, Complete: true}}
 
-	multi := AnalyzeDiscover(input, metadata, nil, hardware.Snapshot{RAMAvailableBytes: 16 * gib, GPUs: []hardware.GPU{{ID: "CUDA0", FreeBytes: 3 * gib}, {ID: "CUDA1", FreeBytes: 3 * gib}}}, 4096, nil, true, true)
+	multi := AnalyzeDiscover(input, metadata, nil, hardware.Snapshot{RAMAvailableBytes: 16 * gib, GPUs: []hardware.GPU{{ID: "CUDA0", FreeBytes: 7 * gib / 2}, {ID: "CUDA1", FreeBytes: 7 * gib / 2}}}, 4096, nil, true, true)
 	if multi.Artifacts[0].Fit != FitMultiGPU {
 		t.Fatalf("multi=%+v", multi.Artifacts[0])
 	}

@@ -143,7 +143,7 @@ func (s *Service) CreateWithOverrides(ctx context.Context, instanceID string, wo
 	owner := scheduler.ResourceOwner{Kind: scheduler.ResourceOwnerBenchmark, ID: runID}
 	lease, err := s.reservations.Acquire(scheduler.AcquireRequest{
 		Owner: owner, Snapshot: snapshot,
-		Placement: scheduler.PlacementRequest{RequiredBytes: demand.VRAMBytes(), Mode: effectiveConfig.GPUMode, Devices: effectiveConfig.GPUDevices, TensorSplit: effectiveConfig.TensorSplit},
+		Placement: scheduler.DemandPlacementRequest(scheduler.PlacementRequest{Mode: effectiveConfig.GPUMode, Devices: effectiveConfig.GPUDevices, TensorSplit: effectiveConfig.TensorSplit}, demand),
 		HostRAM:   demand.HostRAMBytes,
 	})
 	if err != nil {
@@ -224,13 +224,9 @@ func (s *Service) estimateDemandForConfig(target capturedTarget, config Instance
 	}
 	return scheduler.EstimateDemand(scheduler.DemandInput{
 		WeightsBytes: weights,
-		Metadata: scheduler.KVMetadata{
-			Architecture: metadata.Architecture, ContextLength: metadata.ContextLength, BlockCount: metadata.BlockCount,
-			Embedding: metadata.Embedding, HeadCount: metadata.HeadCount, KVHeadCount: metadata.KVHeadCount,
-			KeyLength: metadata.KeyLength, ValueLength: metadata.ValueLength, ExpertCount: metadata.ExpertCount,
-		},
-		MetadataErr: metadataErr,
-		Options:     config.Options,
+		Metadata:     metadata.SchedulerMetadata(),
+		MetadataErr:  metadataErr,
+		Options:      config.Options,
 	})
 }
 

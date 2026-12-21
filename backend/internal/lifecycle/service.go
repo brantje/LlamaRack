@@ -1426,12 +1426,8 @@ func (s *Service) demandInput(m models.Model, path string, options map[string]st
 	return scheduler.DemandInput{
 		WeightsBytes:   m.TotalBytes,
 		CompanionBytes: companionBytes(options),
-		Metadata: scheduler.KVMetadata{
-			Architecture: metadata.Architecture, ContextLength: metadata.ContextLength, BlockCount: metadata.BlockCount,
-			Embedding: metadata.Embedding, HeadCount: metadata.HeadCount, KVHeadCount: metadata.KVHeadCount,
-			KeyLength: metadata.KeyLength, ValueLength: metadata.ValueLength, ExpertCount: metadata.ExpertCount,
-		},
-		MetadataErr: metaErr,
+		Metadata:       metadata.SchedulerMetadata(),
+		MetadataErr:    metaErr,
 		Options:     options,
 	}
 }

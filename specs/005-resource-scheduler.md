@@ -109,9 +109,25 @@ Estimate demand progressively:
 
 1. file-size fallback plus headroom;
 2. GGUF metadata + context/KV/runtime settings;
-3. observed memory for the same artifact/config/binary fingerprint.
+3. GGUF tensor layout (tensor directory of every split shard) + context/KV/runtime settings;
+4. observed memory for the same artifact/config/binary fingerprint.
 
 Never treat disk file size as exact runtime memory.
+
+### 6.1 Tensor-layout estimation
+
+When the tensor directory is readable and its total matches the artifact size, demand follows llama.cpp placement instead of the file size:
+
+- input tensors (`token_embd`, `per_layer_token_embd`, and similar lookup tables) stay in system RAM (`host_resident_bytes`); a model without `output.weight` also counts the tied `token_embd` as the GPU output layer;
+- every block is sized from its own tensors: routed-expert bytes, dense bytes, and its cache;
+- only blocks with key/value projections get a KV cache; sliding-window blocks hold `min(context, window × slots + ubatch)` cells unless `swa-full` is set; recurrent blocks hold per-slot state; hybrid-attention indexers add their key cache;
+- unset `parallel` is sized as llama.cpp's default of 4 slots;
+- GPU runtime overhead is 5% of the GPU-resident weights, at least 256 MiB per GPU;
+- `n-gpu-layers` and `n-cpu-moe` move whole blocks, and their routed experts, to system RAM in llama.cpp's order;
+- multi-GPU tensor splits are layer counts sized from per-layer bytes, so each device gets whole layers that fit its usable VRAM;
+- with `split-mode=row` llama.cpp splits every weight matrix across the GPUs by rows and keeps the KV cache on the main GPU, so placement checks pooled usable VRAM instead of whole layers.
+
+If the tensor directory is unreadable or does not match the artifact, estimation falls back to metadata and file size with a visible warning and lower recommendation confidence.
 
 Observed historical values are only reusable when tied to compatible configuration/binary fingerprints.
 
@@ -125,6 +141,8 @@ Reserve headroom for:
 - GPU driver/runtime overhead;
 - llama.cpp allocation variance;
 - startup/transient allocation spikes.
+
+The default reserve is 1 GiB per GPU, kept free below the reported free VRAM.
 
 The UI may show both raw free memory and scheduler-usable memory.
 
@@ -214,7 +232,7 @@ Manual user configuration can intentionally request multi-GPU behavior.
 Automatic tensor split follows the scheduler-selected device set.
 
 - one selected GPU => no multi-GPU split;
-- multiple selected GPUs => generate a calculated split.
+- multiple selected GPUs => generate a calculated split; with a tensor layout the split is the number of layers per device, sized from per-layer bytes.
 
 ### Manual
 

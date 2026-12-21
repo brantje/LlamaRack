@@ -186,12 +186,12 @@ func TestRuntimeCompanionAndReasonHelpers(t *testing.T) {
 		"other": "selected runtime policy",
 	}
 	for mode, want := range reasons {
-		got := runtimePlanReason(scheduler.RuntimePlan{Fits: true, Mode: mode})
+		got := runtimePlanReason(scheduler.RuntimePlan{Fits: true, Mode: mode}, Metadata{})
 		if !strings.Contains(got, want) {
 			t.Fatalf("mode=%s reason=%q", mode, got)
 		}
 	}
-	if got := runtimePlanReason(scheduler.RuntimePlan{Fits: false}); !strings.Contains(got, "cannot be admitted") {
+	if got := runtimePlanReason(scheduler.RuntimePlan{Fits: false}, Metadata{}); !strings.Contains(got, "cannot be admitted") {
 		t.Fatalf("no-fit reason=%q", got)
 	}
 	if runtimeOptionEnabled(map[string]string{"--cpu-moe": "YES"}, "cpu-moe") != true ||
@@ -243,9 +243,12 @@ func TestRuntimePreviewFindsDenseHybridFeasibleBand(t *testing.T) {
 		ContextLength: context, BlockCount: 65,
 		Embedding: 8192, HeadCount: 32, KVHeadCount: 4,
 	}
+	// The #226 report had 12883906560 free bytes under a 512 MiB reserve; keep
+	// the same scheduler-usable VRAM under the 1 GiB reserve.
+	const reserveDelta = int64(512 * 1024 * 1024)
 	snapshot := hardware.Snapshot{
 		RAMTotalBytes: 16106127360, RAMAvailableBytes: 15032385536,
-		GPUs: []hardware.GPU{{ID: "CUDA0", TotalBytes: 12884901888, FreeBytes: 12883906560}},
+		GPUs: []hardware.GPU{{ID: "CUDA0", TotalBytes: 12884901888 + reserveDelta, FreeBytes: 12883906560 + reserveDelta}},
 	}
 	caps := Capabilities{GPULayers: true, NoKVOffload: true}
 	runtime := RuntimeConfig{GPUMode: "auto", AllowSystemSpillover: true}

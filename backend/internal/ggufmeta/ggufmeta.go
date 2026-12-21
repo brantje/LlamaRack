@@ -59,6 +59,10 @@ type Derived struct {
 	ValueLength     int64  `json:"value_length,omitempty"`
 	ExpertCount     int64  `json:"expert_count,omitempty"`
 	ExpertUsedCount int64  `json:"expert_used_count,omitempty"`
+	// FullAttentionInterval is set by hybrid recurrent architectures that use
+	// full attention in one block per interval.
+	FullAttentionInterval int64 `json:"full_attention_interval,omitempty"`
+	NextNPredictLayers    int64 `json:"nextn_predict_layers,omitempty"`
 }
 
 type Inspection struct {
@@ -515,6 +519,8 @@ func derive(values map[string]string) Derived {
 	d.ValueLength = exactInt(values, prefix+"attention.value_length")
 	d.ExpertCount = exactInt(values, prefix+"expert_count")
 	d.ExpertUsedCount = exactInt(values, prefix+"expert_used_count")
+	d.FullAttentionInterval = exactInt(values, prefix+"full_attention_interval")
+	d.NextNPredictLayers = exactInt(values, prefix+"nextn_predict_layers")
 	return d
 }
 

@@ -232,7 +232,9 @@ Refactor `internal/recommendations` to consume the shared inspector rather than 
 
 Continue improving estimates opportunistically from available metadata, including context and KV-related architecture values where present.
 
-If tensor-directory inspection is added, recommendations may use it for more accurate weight/offload sizing.
+Recommendations read the tensor directory (all split shards, matched by the `-0000N-of-0000M` naming and `split.count`) and use it for weight, per-layer KV, host-resident embedding and routed-expert sizing, as described in the resource scheduler specification. A readable layout lets MoE estimates reach high confidence; an unreadable one adds a metadata warning and falls back to file size.
+
+Generation-speed estimates for MoE models count only the routed experts selected per token (`expert_used_count` of `expert_count`).
 
 Recommendations remain estimates and must degrade gracefully when metadata is absent.
 

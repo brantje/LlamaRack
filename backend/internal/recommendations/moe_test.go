@@ -77,11 +77,12 @@ func TestRecommendMoEOffloadAcceptsMinimumSpillWhenFullSpillExceedsRAM(t *testin
 	const gib = int64(1024 * 1024 * 1024)
 	metadata := Metadata{BlockCount: 40, ExpertCount: 64}
 	memory := MemoryEstimate{WeightsBytes: 20 * gib, KVCacheBytes: gib, RuntimeOverheadBytes: gib}
+	free := 8*gib + gib/2
 	snapshot := hardware.Snapshot{
 		RAMAvailableBytes: 9 * gib,
 		GPUs: []hardware.GPU{
-			{ID: "CUDA0", FreeBytes: 8 * gib},
-			{ID: "CUDA1", FreeBytes: 8 * gib},
+			{ID: "CUDA0", FreeBytes: free},
+			{ID: "CUDA1", FreeBytes: free},
 		},
 	}
 	fit, got := recommendMoEOffload(snapshot, memory, metadata)
@@ -92,7 +93,7 @@ func TestRecommendMoEOffloadAcceptsMinimumSpillWhenFullSpillExceedsRAM(t *testin
 		t.Fatalf("n_cpu_moe=%d want 17", got.NCPUMoe)
 	}
 
-	pooled := (8*gib - defaultVRAMReserve) * 2
+	pooled := (free - defaultVRAMReserve) * 2
 	gpuNow, hostNow := scheduler.MoEWeightDistribution(memory.WeightsBytes, metadata.BlockCount, got.NCPUMoe, metadata.ExpertCount)
 	if gpuNow+memory.KVCacheBytes+memory.RuntimeOverheadBytes > pooled {
 		t.Fatal("minimum spill does not fit pooled VRAM")

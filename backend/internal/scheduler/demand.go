@@ -4,6 +4,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
+
+	"github.com/brantje/llamarack/backend/internal/ggufmeta"
 )
 
 const (
@@ -24,8 +26,22 @@ type ResourceDemand struct {
 	RuntimeOverheadBytes int64
 	GPUSplittableBytes   int64
 	GPUFixedBytes        int64
-	GPU                  []GPUResourceDemand
-	Confidence           string
+	// HostResidentBytes are tensors llama.cpp always keeps in host RAM (input
+	// token and per-layer embeddings), whatever the offload settings.
+	HostResidentBytes int64
+	// GPULayers lists the offloaded layers in llama.cpp order, the output layer
+	// last. It is only set when demand comes from a GGUF tensor layout.
+	GPULayers  []LayerDemand
+	GPU        []GPUResourceDemand
+	Confidence string
+}
+
+// LayerDemand is the GPU memory one offloaded layer needs on its device.
+type LayerDemand struct {
+	// Bytes are the layer's weights plus its KV cache and recurrent state.
+	Bytes int64
+	// OverheadBytes is the runtime compute overhead attributed to the layer.
+	OverheadBytes int64
 }
 
 func (d ResourceDemand) VRAMBytes() int64 {
@@ -46,6 +62,16 @@ type KVMetadata struct {
 	KeyLength     int64
 	ValueLength   int64
 	ExpertCount   int64
+	// ExpertUsedCount is the number of routed experts active per token.
+	ExpertUsedCount int64
+	// FullAttentionInterval and NextNLayers describe hybrid recurrent models
+	// (one full-attention block per interval, plus MTP blocks) when no tensor
+	// layout is available.
+	FullAttentionInterval int64
+	NextNLayers           int64
+	// Layout is the GGUF tensor layout. When it is present and consistent with
+	// the weight size, demand is computed per layer instead of from file size.
+	Layout *ggufmeta.Layout
 }
 
 type DemandInput struct {
@@ -60,6 +86,9 @@ type DemandInput struct {
 }
 
 func EstimateDemand(in DemandInput) ResourceDemand {
+	if layout := demandLayout(in); layout != nil {
+		return estimateLayoutDemand(in, layout)
+	}
 	weights := in.WeightsBytes
 	if weights < 0 {
 		weights = 0
@@ -69,13 +98,7 @@ func EstimateDemand(in DemandInput) ResourceDemand {
 		companion = 0
 	}
 	totalWeights := weights + companion
-	context := in.Context
-	if context <= 0 {
-		context = parseContextOption(in.Options)
-	}
-	if context <= 0 {
-		context = defaultDemandContext
-	}
+	context := demandContext(in)
 	overhead := int64(math.Ceil(float64(totalWeights) * 0.05))
 	if overhead < minRuntimeOverheadMiB {
 		overhead = minRuntimeOverheadMiB
@@ -241,8 +264,37 @@ func optionEnabled(options map[string]string, key string) bool {
 	}
 }
 
+func demandContext(in DemandInput) int64 {
+	context := in.Context
+	if context <= 0 {
+		context = parseContextOption(in.Options)
+	}
+	if context <= 0 {
+		context = defaultDemandContext
+	}
+	return context
+}
+
 func estimateKVBytes(context int64, m KVMetadata, options map[string]string) int64 {
-	if context <= 0 || m.BlockCount <= 0 || m.Embedding <= 0 || m.HeadCount <= 0 {
+	if context <= 0 || m.BlockCount <= 0 {
+		return 0
+	}
+	return context * attentionLayerCount(m) * kvBytesPerToken(m, options)
+}
+
+// attentionLayerCount is the number of blocks with a KV cache when only GGUF
+// metadata is available. Hybrid recurrent models declare one full-attention
+// block per interval; their MTP blocks always use full attention.
+func attentionLayerCount(m KVMetadata) int64 {
+	if m.FullAttentionInterval <= 0 || m.NextNLayers < 0 || m.NextNLayers > m.BlockCount {
+		return m.BlockCount
+	}
+	return (m.BlockCount-m.NextNLayers)/m.FullAttentionInterval + m.NextNLayers
+}
+
+// kvBytesPerToken is the K+V cache size of one attention block for one token.
+func kvBytesPerToken(m KVMetadata, options map[string]string) int64 {
+	if m.Embedding <= 0 || m.HeadCount <= 0 {
 		return 0
 	}
 	kvHeads := m.KVHeadCount
@@ -262,7 +314,7 @@ func estimateKVBytes(context int64, m KVMetadata, options map[string]string) int
 	}
 	keyBytes := cacheElementBytes(options, "cache-type-k")
 	valueBytes := cacheElementBytes(options, "cache-type-v")
-	return context * m.BlockCount * kvHeads * (keyDim*keyBytes + valueDim*valueBytes)
+	return kvHeads * (keyDim*keyBytes + valueDim*valueBytes)
 }
 
 func cacheElementBytes(options map[string]string, key string) int64 {
