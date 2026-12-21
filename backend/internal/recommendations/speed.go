@@ -32,7 +32,7 @@ func estimateGenerationSpeed(snapshot hardware.Snapshot, memory MemoryEstimate, 
 
 	switch offload.Mode {
 	case "full", "multi_gpu":
-		return estimateGPUGenerationSpeed(snapshot, memory, offload, guide)
+		return estimateGPUGenerationSpeed(snapshot, memory, offload, guide, metadata)
 	case "partial", "hybrid", "moe":
 		return estimateHybridGenerationSpeed(snapshot, memory, offload, guide, metadata)
 	case "cpu":
@@ -42,12 +42,14 @@ func estimateGenerationSpeed(snapshot hardware.Snapshot, memory MemoryEstimate, 
 	}
 }
 
-func estimateGPUGenerationSpeed(snapshot hardware.Snapshot, memory MemoryEstimate, offload Offload, guide QuantizationGuide) GenerationSpeedEstimate {
+func estimateGPUGenerationSpeed(snapshot hardware.Snapshot, memory MemoryEstimate, offload Offload, guide QuantizationGuide, metadata Metadata) GenerationSpeedEstimate {
 	devices, reason := speedDevices(snapshot, offload, false)
 	if reason != "" {
 		return unavailableGenerationSpeed(reason)
 	}
-	trafficBytes := float64(memory.WeightsBytes + memory.KVCacheBytes)
+	traffic := decodeTrafficFor(memory, metadata)
+	weightTraffic := traffic.dense + traffic.experts*traffic.activeRatio
+	trafficBytes := weightTraffic + float64(memory.KVCacheBytes)
 	if trafficBytes <= 0 {
 		return unavailableGenerationSpeed("Estimated decode memory traffic is unavailable.")
 	}
@@ -60,13 +62,14 @@ func estimateGPUGenerationSpeed(snapshot hardware.Snapshot, memory MemoryEstimat
 	}
 
 	reason = fmt.Sprintf(
-		"Bandwidth-limited generation/decode estimate using %s, %s of GGUF weights and %s of KV-cache traffic at the selected context. The range assumes %.0f–%.0f%% of theoretical VRAM bandwidth; actual llama.cpp kernels, clocks and workload can differ.",
+		"Bandwidth-limited generation/decode estimate using %s, %s of GGUF weight traffic per token and %s of KV-cache traffic at the selected context. The range assumes %.0f–%.0f%% of theoretical VRAM bandwidth; actual llama.cpp kernels, clocks and workload can differ.",
 		formatDeviceBandwidth(devices),
-		formatBinaryBytes(memory.WeightsBytes),
+		formatBinaryBytes(int64(weightTraffic)),
 		formatBinaryBytes(memory.KVCacheBytes),
 		lowEfficiency*100,
 		highEfficiency*100,
 	)
+	reason += traffic.note()
 	if len(devices) > 1 {
 		reason += " Multi-GPU estimates follow the planned tensor split and include a conservative synchronization allowance."
 	}
@@ -99,8 +102,16 @@ func estimateHybridGenerationSpeed(snapshot hardware.Snapshot, memory MemoryEsti
 	if gpuFraction <= 0 {
 		return unavailableGenerationSpeed("The placement does not offload enough model weights to estimate a GPU + CPU generation path.")
 	}
-	gpuTraffic := gpuWeights
-	hostTraffic := hostWeights
+	traffic := decodeTrafficFor(memory, metadata)
+	var gpuTraffic, hostTraffic float64
+	if offload.Mode == "moe" {
+		gpuTraffic = traffic.dense + (traffic.experts-hostWeights)*traffic.activeRatio
+		hostTraffic = hostWeights * traffic.activeRatio
+	} else {
+		factor := traffic.readFactor()
+		gpuTraffic = gpuWeights * factor
+		hostTraffic = hostWeights * factor
+	}
 	if offload.KVOnGPU {
 		gpuTraffic += float64(memory.KVCacheBytes)
 	} else {
@@ -145,7 +156,7 @@ func estimateHybridGenerationSpeed(snapshot hardware.Snapshot, memory MemoryEsti
 	}
 	if offload.Mode == "moe" {
 		reason = fmt.Sprintf(
-			"MoE bandwidth-limited generation/decode estimate: about %.0f%% of model weight bytes stay on GPU and %.0f%% are served from system RAM as routed-expert weights, under the conservative expert-share heuristic. GPU traffic uses %s; host traffic uses %.0f GB/s measured memory-copy throughput; approximately %s/token of activation traffic crosses a %.1f GB/s theoretical PCIe link. The selected context's %s KV cache is accounted for in %s traffic. Actual routed-expert activation, llama.cpp kernels and expert locality can differ.",
+			"MoE bandwidth-limited generation/decode estimate: about %.0f%% of model weight bytes stay on GPU and %.0f%% are served from system RAM as routed-expert weights, under the conservative expert-share heuristic."+traffic.note()+" GPU traffic uses %s; host traffic uses %.0f GB/s measured memory-copy throughput; approximately %s/token of activation traffic crosses a %.1f GB/s theoretical PCIe link. The selected context's %s KV cache is accounted for in %s traffic. Actual routed-expert activation, llama.cpp kernels and expert locality can differ.",
 			gpuFraction*100,
 			(1-gpuFraction)*100,
 			formatDeviceBandwidth(devices),
@@ -175,6 +186,46 @@ func estimateHybridGenerationSpeed(snapshot hardware.Snapshot, memory MemoryEsti
 		)
 	}
 	return finishGenerationSpeed(slowSeconds, fastSeconds, reason)
+}
+
+// decodeTraffic splits the weight bytes a decoded token reads into dense
+// weights, read in full, and routed experts, of which only the router-selected
+// share is read.
+type decodeTraffic struct {
+	dense       float64
+	experts     float64
+	activeRatio float64
+	used        int64
+	total       int64
+}
+
+func decodeTrafficFor(memory MemoryEstimate, metadata Metadata) decodeTraffic {
+	weights := float64(memory.WeightsBytes)
+	if metadata.ExpertCount <= 0 || metadata.ExpertUsedCount <= 0 || metadata.ExpertUsedCount >= metadata.ExpertCount {
+		return decodeTraffic{dense: weights, activeRatio: 1}
+	}
+	experts := weights * scheduler.ExpertWeightShare(metadata.ExpertCount)
+	return decodeTraffic{
+		dense: weights - experts, experts: experts,
+		activeRatio: float64(metadata.ExpertUsedCount) / float64(metadata.ExpertCount),
+		used:        metadata.ExpertUsedCount, total: metadata.ExpertCount,
+	}
+}
+
+// readFactor is the share of a layer's weight bytes one decoded token reads.
+func (t decodeTraffic) readFactor() float64 {
+	weights := t.dense + t.experts
+	if weights <= 0 {
+		return 1
+	}
+	return (t.dense + t.experts*t.activeRatio) / weights
+}
+
+func (t decodeTraffic) note() string {
+	if t.total <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(" Each token reads the dense weights and only the %d of %d routed experts the router selects.", t.used, t.total)
 }
 
 func speedDevices(snapshot hardware.Snapshot, offload Offload, requirePCIe bool) ([]hardware.GPU, string) {

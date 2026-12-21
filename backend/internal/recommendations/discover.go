@@ -112,12 +112,9 @@ func AnalyzeDiscoverWithCapabilities(inputs []ArtifactInput, metadata Metadata, 
 			Fit:                      FitUnknown,
 			FitLabel:                 "Fit unknown",
 			EstimatedGenerationSpeed: unavailableGenerationSpeed("A runnable GPU placement and memory-bandwidth telemetry are required before generation speed can be estimated."),
-			Confidence:               confidence(metadata, metadataErr),
+			Confidence:               capConfidence(confidence(metadata, metadataErr), metadata),
 			weightsBytes:             input.WeightsBytes,
 			complete:                 input.Complete,
-		}
-		if metadata.ExpertCount > 0 && artifact.Confidence == "high" {
-			artifact.Confidence = "medium"
 		}
 		if guide.Warning != "" {
 			artifact.Warnings = append(artifact.Warnings, guide.Warning)

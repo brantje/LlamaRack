@@ -11,23 +11,28 @@ import (
 	"github.com/brantje/llamarack/backend/internal/hardware"
 )
 
-const defaultVRAMReserveBytes int64 = 512 * 1024 * 1024
+// defaultVRAMReserveBytes is the per-GPU headroom placement never plans into.
+// It matches llama.cpp's --fit-target default margin.
+const defaultVRAMReserveBytes int64 = 1024 * 1024 * 1024
 
 type PlacementRequest struct {
-	RequiredBytes int64
-	HostRAMBytes  int64
-	Mode          string
-	Devices       []string
-	TensorSplit   string
-	ReserveBytes     int64
+	RequiredBytes   int64
+	HostRAMBytes    int64
+	Mode            string
+	Devices         []string
+	TensorSplit     string
+	ReserveBytes    int64
 	SplittableBytes int64
 	FixedBytes      int64
+	// Layers is the per-layer GPU demand from a tensor layout. When set,
+	// placement assigns whole layers to devices and FixedBytes sit on the first.
+	Layers []LayerDemand
 }
 
 type Placement struct {
-	Devices        []string `json:"devices"`
-	TensorSplit    string   `json:"tensor_split,omitempty"`
-	RequiredBytes  int64    `json:"required_bytes"`
+	Devices        []string            `json:"devices"`
+	TensorSplit    string              `json:"tensor_split,omitempty"`
+	RequiredBytes  int64               `json:"required_bytes"`
 	AvailableBytes int64               `json:"available_bytes"`
 	DeviceDemand   []GPUResourceDemand `json:"-"`
 	Fits           bool                `json:"fits"`
@@ -52,6 +57,9 @@ func PlanPlacement(snapshot hardware.Snapshot, request PlacementRequest) (Placem
 	}
 	if len(snapshot.GPUs) == 0 {
 		return Placement{RequiredBytes: request.RequiredBytes, Fits: request.RequiredBytes == 0}, nil
+	}
+	if len(request.Layers) > 0 && request.RequiredBytes > 0 {
+		return planLayerPlacement(snapshot, request, reserve, mode)
 	}
 
 	byID := make(map[string]hardware.GPU, len(snapshot.GPUs))
@@ -178,7 +186,6 @@ func intString(value int64) string {
 	}
 	return string(buffer[pos:])
 }
-
 
 func manualPlacementDemand(request PlacementRequest, devices []string) ([]GPUResourceDemand, error) {
 	if request.RequiredBytes < 0 || request.SplittableBytes < 0 || request.FixedBytes < 0 {

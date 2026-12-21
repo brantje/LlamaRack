@@ -91,7 +91,8 @@ func TestPlacementRejectsFileSizeFitButNotRuntimeDemand(t *testing.T) {
 	if demand.VRAMBytes() <= m.TotalBytes {
 		t.Fatalf("runtime demand %d should exceed file size %d", demand.VRAMBytes(), m.TotalBytes)
 	}
-	snapshot := hardware.Snapshot{GPUs: []hardware.GPU{{ID: "CUDA0", FreeBytes: 1600 * 1024 * 1024}}}
+	// 1088 MiB usable after the default 1 GiB reserve: enough for the file, not the runtime demand.
+	snapshot := hardware.Snapshot{GPUs: []hardware.GPU{{ID: "CUDA0", FreeBytes: (1088 + 1024) * 1024 * 1024}}}
 	fileFit, err := scheduler.PlanPlacement(snapshot, scheduler.PlacementRequest{RequiredBytes: m.TotalBytes})
 	if err != nil || !fileFit.Fits {
 		t.Fatalf("file size should fit: %+v err=%v", fileFit, err)

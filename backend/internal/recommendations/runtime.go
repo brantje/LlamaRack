@@ -31,16 +31,11 @@ func AnalyzeRuntime(model models.Model, path string, snapshot hardware.Snapshot,
 		ModelID: model.ID, ContextLength: contextLength, ContextCapability: capability, ContextAssumed: assumed,
 		Metadata: metadata, Quantization: ExplainQuantization(model.Quantization), Memory: memory,
 	}
-	if metadataErr != nil {
-		result.MetadataWarning = metadataErr.Error()
-	}
+	result.MetadataWarning = metadataWarning(metadata, metadataErr)
 	if hardwareErr != nil {
 		result.HardwareWarning = hardwareErr.Error()
 	}
-	result.Confidence = confidence(metadata, metadataErr)
-	if metadata.ExpertCount > 0 && result.Confidence == "high" {
-		result.Confidence = "medium"
-	}
+	result.Confidence = capConfidence(confidence(metadata, metadataErr), metadata)
 
 	if hardwareErr != nil {
 		result.Offload = Offload{Mode: "cpu", Reason: "Hardware availability is unknown, so runnable placement cannot be confirmed."}
@@ -170,11 +165,7 @@ func runtimeRequest(snapshot hardware.Snapshot, idle *hardware.Snapshot, weights
 		IdleSnapshot: idle,
 		Demand: scheduler.DemandInput{
 			WeightsBytes: weights, CompanionBytes: companionBytes, Context: context,
-			Metadata: scheduler.KVMetadata{
-				Architecture: metadata.Architecture, ContextLength: metadata.ContextLength, BlockCount: metadata.BlockCount,
-				Embedding: metadata.Embedding, HeadCount: metadata.HeadCount, KVHeadCount: metadata.KVHeadCount,
-				KeyLength: metadata.KeyLength, ValueLength: metadata.ValueLength, ExpertCount: metadata.ExpertCount,
-			},
+			Metadata: metadata.SchedulerMetadata(),
 			MetadataErr: metadataErr,
 			Options: options,
 		},
@@ -198,26 +189,19 @@ func runtimeMemory(weights, companionBytes, context int64, metadata Metadata, op
 	}
 	demand := scheduler.EstimateDemand(scheduler.DemandInput{
 		WeightsBytes: weights, CompanionBytes: companionBytes, Context: context,
-		Metadata: scheduler.KVMetadata{
-			Architecture: metadata.Architecture, ContextLength: metadata.ContextLength, BlockCount: metadata.BlockCount,
-			Embedding: metadata.Embedding, HeadCount: metadata.HeadCount, KVHeadCount: metadata.KVHeadCount,
-			KeyLength: metadata.KeyLength, ValueLength: metadata.ValueLength, ExpertCount: metadata.ExpertCount,
-		},
+		Metadata: metadata.SchedulerMetadata(),
 		Options: full,
 	})
 	cpuOptions := cloneRuntimeOptions(full)
 	cpuOptions["n-gpu-layers"] = "0"
 	cpu := scheduler.EstimateDemand(scheduler.DemandInput{
 		WeightsBytes: weights, CompanionBytes: companionBytes, Context: context,
-		Metadata: scheduler.KVMetadata{
-			Architecture: metadata.Architecture, ContextLength: metadata.ContextLength, BlockCount: metadata.BlockCount,
-			Embedding: metadata.Embedding, HeadCount: metadata.HeadCount, KVHeadCount: metadata.KVHeadCount,
-			KeyLength: metadata.KeyLength, ValueLength: metadata.ValueLength, ExpertCount: metadata.ExpertCount,
-		},
+		Metadata: metadata.SchedulerMetadata(),
 		Options: cpuOptions,
 	})
 	return MemoryEstimate{
-		WeightsBytes: demand.WeightsBytes, KVCacheBytes: demand.KVCacheBytes, RuntimeOverheadBytes: demand.RuntimeOverheadBytes,
+		WeightsBytes: demand.WeightsBytes, HostResidentBytes: demand.HostResidentBytes,
+		KVCacheBytes: demand.KVCacheBytes, RuntimeOverheadBytes: demand.RuntimeOverheadBytes,
 		CPUOnlyRAMBytes: cpu.HostRAMBytes, FullOffloadVRAMBytes: demand.VRAMBytes(),
 	}
 }
@@ -252,11 +236,19 @@ func offloadFromRuntimePlan(plan scheduler.RuntimePlan, metadata Metadata) Offlo
 		Mode: plan.Mode, GPULayers: layers, NCPUMoe: nCPUMoe,
 		Devices: devices, TensorSplit: tensorSplit,
 		KVOnGPU: kvOnGPU,
-		Reason: runtimePlanReason(plan),
+		Reason: runtimePlanReason(plan, metadata),
 	}
 }
 
-func runtimePlanReason(plan scheduler.RuntimePlan) string {
+func runtimePlanReason(plan scheduler.RuntimePlan, metadata Metadata) string {
+	reason := runtimePlanModeReason(plan)
+	if plan.Fits && metadata.Layout != nil {
+		reason += " Weights, embeddings kept in system RAM and per-layer KV cache are sized from the GGUF tensor layout."
+	}
+	return reason
+}
+
+func runtimePlanModeReason(plan scheduler.RuntimePlan) string {
 	if !plan.Fits {
 		return "The selected runtime policy cannot be admitted with the currently available GPU and host RAM."
 	}

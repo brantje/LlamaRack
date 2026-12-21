@@ -37,11 +37,12 @@ func TestAlwaysOnResourceBlockWaitsForCapacityThenReconciles(t *testing.T) {
 
 	// While another start holds a reservation for the just-freed capacity, the
 	// blocked Always-On victim must not steal it even if the snapshot looks large.
-	gapHardware := &sequenceHardware{snapshots: []hardware.Snapshot{{GPUs: []hardware.GPU{{ID: "CUDA0", FreeBytes: 3 * testGiB}}}}}
+	// 3.5 GiB free leaves 2.5 GiB usable after the default 1 GiB reserve.
+	gapHardware := &sequenceHardware{snapshots: []hardware.Snapshot{{GPUs: []hardware.GPU{{ID: "CUDA0", FreeBytes: 7 * testGiB / 2}}}}}
 	s.hardware = gapHardware
 	requesterLease, err := s.reservations.Acquire(scheduler.AcquireRequest{
 		InstanceID: "requester",
-		Snapshot:   hardware.Snapshot{GPUs: []hardware.GPU{{ID: "CUDA0", FreeBytes: 3 * testGiB}}},
+		Snapshot:   hardware.Snapshot{GPUs: []hardware.GPU{{ID: "CUDA0", FreeBytes: 7 * testGiB / 2}}},
 		Placement:  scheduler.PlacementRequest{RequiredBytes: 2 * testGiB},
 	})
 	if err != nil || !requesterLease.Placement.Fits {
@@ -57,7 +58,7 @@ func TestAlwaysOnResourceBlockWaitsForCapacityThenReconciles(t *testing.T) {
 	// capacity keeps the desired-running Instance explicitly resource-blocked.
 	fake := &sequenceHardware{snapshots: []hardware.Snapshot{
 		{GPUs: []hardware.GPU{{ID: "CUDA0", FreeBytes: testGiB}}},
-		{GPUs: []hardware.GPU{{ID: "CUDA0", FreeBytes: 3 * testGiB}}},
+		{GPUs: []hardware.GPU{{ID: "CUDA0", FreeBytes: 7 * testGiB / 2}}},
 	}}
 	s.hardware = fake
 	s.reconcileResourceBlocked(victim.ID)

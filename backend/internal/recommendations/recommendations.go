@@ -14,7 +14,7 @@ import (
 const (
 	mib                = int64(1024 * 1024)
 	defaultContext     = 4096
-	defaultVRAMReserve = 512 * mib
+	defaultVRAMReserve = 1024 * mib // matches the scheduler reserve and llama.cpp --fit-target
 	defaultRAMReserve  = 1024 * mib
 )
 
@@ -29,6 +29,42 @@ type Metadata struct {
 	ValueLength     int64  `json:"value_length,omitempty"`
 	ExpertCount     int64  `json:"expert_count,omitempty"`
 	ExpertUsedCount int64  `json:"expert_used_count,omitempty"`
+	// FullAttentionInterval and NextNLayers size the KV cache of hybrid
+	// recurrent models when no tensor layout is available.
+	FullAttentionInterval int64 `json:"-"`
+	NextNLayers           int64 `json:"-"`
+	// Layout is the GGUF tensor layout of a local model, when it could be read.
+	Layout *ggufmeta.Layout `json:"-"`
+	// LayoutWarning explains why a local model's tensor layout is unavailable.
+	LayoutWarning string `json:"-"`
+}
+
+// SchedulerMetadata converts recommendation metadata to the scheduler's demand input.
+func (m Metadata) SchedulerMetadata() scheduler.KVMetadata {
+	return scheduler.KVMetadata{
+		Architecture: m.Architecture, ContextLength: m.ContextLength, BlockCount: m.BlockCount,
+		Embedding: m.Embedding, HeadCount: m.HeadCount, KVHeadCount: m.KVHeadCount,
+		KeyLength: m.KeyLength, ValueLength: m.ValueLength, ExpertCount: m.ExpertCount,
+		ExpertUsedCount: m.ExpertUsedCount, FullAttentionInterval: m.FullAttentionInterval,
+		NextNLayers: m.NextNLayers, Layout: m.Layout,
+	}
+}
+
+// capConfidence lowers a high confidence for MoE models whose expert placement
+// had to be estimated from file size instead of the tensor layout.
+func capConfidence(value string, m Metadata) string {
+	if value == "high" && m.ExpertCount > 0 && m.Layout == nil {
+		return "medium"
+	}
+	return value
+}
+
+// metadataWarning combines a metadata read error with a tensor layout warning.
+func metadataWarning(m Metadata, err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	return m.LayoutWarning
 }
 
 type Capabilities struct {
@@ -46,7 +82,10 @@ type QuantizationInfo struct {
 }
 
 type MemoryEstimate struct {
-	WeightsBytes         int64 `json:"weights_bytes"`
+	WeightsBytes int64 `json:"weights_bytes"`
+	// HostResidentBytes are weights llama.cpp always keeps in system RAM, such
+	// as token and per-layer embedding tables. They are excluded from VRAM.
+	HostResidentBytes    int64 `json:"host_resident_bytes"`
 	KVCacheBytes         int64 `json:"kv_cache_bytes"`
 	RuntimeOverheadBytes int64 `json:"runtime_overhead_bytes"`
 	CPUOnlyRAMBytes      int64 `json:"cpu_only_ram_bytes"`
@@ -97,16 +136,11 @@ func AnalyzeWithCapabilities(model models.Model, path string, snapshot hardware.
 		ModelID: model.ID, ContextLength: contextLength, ContextCapability: capability, ContextAssumed: assumed,
 		Metadata: metadata, Quantization: ExplainQuantization(model.Quantization), Memory: memory,
 	}
-	if metadataErr != nil {
-		result.MetadataWarning = metadataErr.Error()
-	}
+	result.MetadataWarning = metadataWarning(metadata, metadataErr)
 	if hardwareErr != nil {
 		result.HardwareWarning = hardwareErr.Error()
 	}
-	result.Confidence = confidence(metadata, metadataErr)
-	if metadata.ExpertCount > 0 && result.Confidence == "high" {
-		result.Confidence = "medium"
-	}
+	result.Confidence = capConfidence(confidence(metadata, metadataErr), metadata)
 	result.CPUFit = fitsRAM(snapshot.RAMAvailableBytes, memory.CPUOnlyRAMBytes)
 	classified := classifyOffloadWithCapabilities(snapshot, model.TotalBytes, contextLength, metadata, capabilities)
 	result.CurrentFit, result.Offload = classified.Fit, classified.Offload
@@ -150,25 +184,18 @@ func estimateMemory(weights, context int64, metadata Metadata) MemoryEstimate {
 	demand := scheduler.EstimateDemand(scheduler.DemandInput{
 		WeightsBytes: weights,
 		Context:      context,
-		Metadata: scheduler.KVMetadata{
-			Architecture: metadata.Architecture, ContextLength: metadata.ContextLength, BlockCount: metadata.BlockCount,
-			Embedding: metadata.Embedding, HeadCount: metadata.HeadCount, KVHeadCount: metadata.KVHeadCount,
-			KeyLength: metadata.KeyLength, ValueLength: metadata.ValueLength, ExpertCount: metadata.ExpertCount,
-		},
+		Metadata:     metadata.SchedulerMetadata(),
 	})
 	total := demand.WeightsBytes + demand.KVCacheBytes + demand.RuntimeOverheadBytes
 	return MemoryEstimate{
-		WeightsBytes: demand.WeightsBytes, KVCacheBytes: demand.KVCacheBytes, RuntimeOverheadBytes: demand.RuntimeOverheadBytes,
-		CPUOnlyRAMBytes: total, FullOffloadVRAMBytes: total,
+		WeightsBytes: demand.WeightsBytes, HostResidentBytes: demand.HostResidentBytes,
+		KVCacheBytes: demand.KVCacheBytes, RuntimeOverheadBytes: demand.RuntimeOverheadBytes,
+		CPUOnlyRAMBytes: total, FullOffloadVRAMBytes: demand.VRAMBytes(),
 	}
 }
 
 func estimateKV(context int64, m Metadata) int64 {
-	return scheduler.EstimateDemand(scheduler.DemandInput{Context: context, Metadata: scheduler.KVMetadata{
-		Architecture: m.Architecture, ContextLength: m.ContextLength, BlockCount: m.BlockCount,
-		Embedding: m.Embedding, HeadCount: m.HeadCount, KVHeadCount: m.KVHeadCount,
-		KeyLength: m.KeyLength, ValueLength: m.ValueLength, ExpertCount: m.ExpertCount,
-	}}).KVCacheBytes
+	return scheduler.EstimateDemand(scheduler.DemandInput{Context: context, Metadata: m.SchedulerMetadata()}).KVCacheBytes
 }
 
 func recommendOffload(snapshot hardware.Snapshot, memory MemoryEstimate, metadata Metadata) (bool, Offload) {
@@ -478,6 +505,14 @@ func ReadMetadata(path string) (Metadata, error) {
 		Architecture: d.Architecture, ContextLength: d.ContextLength, BlockCount: d.BlockCount,
 		Embedding: d.Embedding, HeadCount: d.HeadCount, KVHeadCount: d.KVHeadCount,
 		KeyLength: d.KeyLength, ValueLength: d.ValueLength,
+		FullAttentionInterval: d.FullAttentionInterval, NextNLayers: d.NextNPredictLayers,
+	}
+	if inspection.TensorCount > 0 {
+		if layout, err := ggufmeta.ReadLayout(path); err == nil {
+			metadata.Layout = layout
+		} else {
+			metadata.LayoutWarning = err.Error() + "; memory estimates fall back to GGUF file size."
+		}
 	}
 	for _, entry := range inspection.Metadata {
 		if entry.Key == d.Architecture+".expert_count" {

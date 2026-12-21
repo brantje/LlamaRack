@@ -224,13 +224,9 @@ func (s *Service) estimateDemandForConfig(target capturedTarget, config Instance
 	}
 	return scheduler.EstimateDemand(scheduler.DemandInput{
 		WeightsBytes: weights,
-		Metadata: scheduler.KVMetadata{
-			Architecture: metadata.Architecture, ContextLength: metadata.ContextLength, BlockCount: metadata.BlockCount,
-			Embedding: metadata.Embedding, HeadCount: metadata.HeadCount, KVHeadCount: metadata.KVHeadCount,
-			KeyLength: metadata.KeyLength, ValueLength: metadata.ValueLength, ExpertCount: metadata.ExpertCount,
-		},
-		MetadataErr: metadataErr,
-		Options:     config.Options,
+		Metadata:     metadata.SchedulerMetadata(),
+		MetadataErr:  metadataErr,
+		Options:      config.Options,
 	})
 }
 

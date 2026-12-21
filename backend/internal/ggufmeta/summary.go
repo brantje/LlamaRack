@@ -125,6 +125,7 @@ func summaryMetadataKey(key string) bool {
 		".expert_count",
 		".expert_used_count",
 		".nextn_predict_layers",
+		".full_attention_interval",
 	} {
 		if strings.HasSuffix(key, suffix) {
 			return true

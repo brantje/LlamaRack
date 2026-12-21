@@ -106,6 +106,9 @@ func recommendationMetadata(value ggufmeta.Derived) recommendations.Metadata {
 		ValueLength:     value.ValueLength,
 		ExpertCount:     value.ExpertCount,
 		ExpertUsedCount: value.ExpertUsedCount,
+
+		FullAttentionInterval: value.FullAttentionInterval,
+		NextNLayers:           value.NextNPredictLayers,
 	}
 }
 

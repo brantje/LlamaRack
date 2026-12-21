@@ -337,6 +337,7 @@ func planDemandPlacement(base PlacementRequest, snapshot hardware.Snapshot, dema
 	request.HostRAMBytes = demand.HostRAMBytes
 	request.SplittableBytes = demand.GPUSplittableBytes
 	request.FixedBytes = demand.GPUFixedBytes
+	request.Layers = demand.GPULayers
 	return PlanPlacement(snapshot, request)
 }
 
