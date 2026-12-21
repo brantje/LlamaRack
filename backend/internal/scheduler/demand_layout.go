@@ -24,24 +24,31 @@ const (
 // demandLayout returns the tensor layout to estimate from, or nil when the
 // layout is missing or does not describe the weights being estimated.
 func demandLayout(in DemandInput) *ggufmeta.Layout {
-	layout := in.Metadata.Layout
-	if layout == nil || len(layout.Blocks) == 0 || layout.TensorBytes <= 0 {
+	if !LayoutMatchesWeights(in.Metadata.Layout, in.WeightsBytes) {
 		return nil
 	}
-	if in.WeightsBytes > 0 {
-		slack := int64(float64(in.WeightsBytes) * layoutWeightSlackShare)
-		if slack < minLayoutWeightSlack {
-			slack = minLayoutWeightSlack
-		}
-		difference := layout.TensorBytes - in.WeightsBytes
-		if difference < 0 {
-			difference = -difference
-		}
-		if difference > slack {
-			return nil
-		}
+	return in.Metadata.Layout
+}
+
+// LayoutMatchesWeights reports whether demand estimation uses layout for a
+// model of the given weight size: the layout must have blocks and tensors, and
+// its tensor bytes must be within 5% (at least 64 MiB) of a known weight size.
+func LayoutMatchesWeights(layout *ggufmeta.Layout, weights int64) bool {
+	if layout == nil || len(layout.Blocks) == 0 || layout.TensorBytes <= 0 {
+		return false
 	}
-	return layout
+	if weights <= 0 {
+		return true
+	}
+	slack := int64(float64(weights) * layoutWeightSlackShare)
+	if slack < minLayoutWeightSlack {
+		slack = minLayoutWeightSlack
+	}
+	difference := layout.TensorBytes - weights
+	if difference < 0 {
+		difference = -difference
+	}
+	return difference <= slack
 }
 
 // estimateLayoutDemand mirrors how llama.cpp places a model: input embeddings

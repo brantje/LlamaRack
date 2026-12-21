@@ -21,6 +21,7 @@ type RuntimeConfig struct {
 
 func AnalyzeRuntime(model models.Model, path string, snapshot hardware.Snapshot, requestedContext int64, hardwareErr error, capabilities Capabilities, runtime RuntimeConfig) Recommendation {
 	metadata, metadataErr := ReadMetadata(path)
+	metadata = metadata.forWeights(model.TotalBytes)
 	contextLength, assumed := chooseContext(requestedContext)
 	capability := int64(model.ContextLength)
 	if capability <= 0 {

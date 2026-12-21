@@ -234,3 +234,24 @@ func TestAttentionLayerCountForHybridMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestLayoutMatchesWeights(t *testing.T) {
+	layout := &ggufmeta.Layout{TensorBytes: 10 * 1024 * testMiB, Blocks: []ggufmeta.BlockLayout{{DenseBytes: 1}}}
+	for name, tc := range map[string]struct {
+		layout  *ggufmeta.Layout
+		weights int64
+		want    bool
+	}{
+		"nil layout":          {nil, 1, false},
+		"no blocks":           {&ggufmeta.Layout{TensorBytes: 1}, 1, false},
+		"no tensor bytes":     {&ggufmeta.Layout{Blocks: []ggufmeta.BlockLayout{{}}}, 1, false},
+		"unknown weights":     {layout, 0, true},
+		"within 5%":           {layout, 10*1024*testMiB + 500*testMiB, true},
+		"beyond 5%":           {layout, 10*1024*testMiB + 600*testMiB, false},
+		"within 64 MiB slack": {&ggufmeta.Layout{TensorBytes: 100 * testMiB, Blocks: layout.Blocks}, 160 * testMiB, true},
+	} {
+		if got := LayoutMatchesWeights(tc.layout, tc.weights); got != tc.want {
+			t.Errorf("%s: got %v want %v", name, got, tc.want)
+		}
+	}
+}

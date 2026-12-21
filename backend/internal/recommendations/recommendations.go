@@ -50,6 +50,19 @@ func (m Metadata) SchedulerMetadata() scheduler.KVMetadata {
 	}
 }
 
+// forWeights drops a tensor layout that demand estimation would reject for a
+// model of the given weight size, and explains the fallback, so confidence,
+// warnings and plan reasons match the estimate that was made.
+func (m Metadata) forWeights(weights int64) Metadata {
+	if m.Layout == nil || scheduler.LayoutMatchesWeights(m.Layout, weights) {
+		return m
+	}
+	m.LayoutWarning = "GGUF tensor layout totals " + formatBinaryBytes(m.Layout.TensorBytes) + " but the model is " +
+		formatBinaryBytes(weights) + "; memory estimates fall back to GGUF file size."
+	m.Layout = nil
+	return m
+}
+
 // capConfidence lowers a high confidence for MoE models whose expert placement
 // had to be estimated from file size instead of the tensor layout.
 func capConfidence(value string, m Metadata) string {
@@ -126,6 +139,7 @@ func Analyze(model models.Model, path string, snapshot hardware.Snapshot, reques
 
 func AnalyzeWithCapabilities(model models.Model, path string, snapshot hardware.Snapshot, requestedContext int64, hardwareErr error, capabilities Capabilities) Recommendation {
 	metadata, metadataErr := ReadMetadata(path)
+	metadata = metadata.forWeights(model.TotalBytes)
 	contextLength, assumed := chooseContext(requestedContext)
 	capability := int64(model.ContextLength)
 	if capability <= 0 {

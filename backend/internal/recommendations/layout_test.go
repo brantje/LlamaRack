@@ -304,3 +304,34 @@ func TestGenerationSpeedReadsOnlyActiveExperts(t *testing.T) {
 		t.Fatalf("empty traffic read factor=%f", factor)
 	}
 }
+
+// TestAnalyzeRuntimeDropsLayoutThatDoesNotMatchModel pairs the Qwen4 tensor
+// layout with a model of a different size. Demand estimation rejects that
+// layout and sizes from the file, so the result must not claim layout-based
+// sizing or high MoE confidence, and must explain the fallback.
+func TestAnalyzeRuntimeDropsLayoutThatDoesNotMatchModel(t *testing.T) {
+	path := extractQwen4ExpFixture(t)
+	model := models.Model{ID: "qwen4", TotalBytes: qwen4ExpWeights / 2, ContextLength: 256000, Quantization: "Q6_K"}
+	runtime := RuntimeConfig{GPUMode: "auto", Options: qwen4ExpInstanceOptions()}
+	result := AnalyzeRuntime(model, path, dualRTX4060Ti(), 131072, nil, moeCapabilities(), runtime)
+	if result.Confidence != "medium" || !strings.Contains(result.MetadataWarning, "fall back to GGUF file size") || !strings.Contains(result.MetadataWarning, "50.4 GiB") {
+		t.Fatalf("a mismatched layout must cap MoE confidence and warn: confidence=%s warning=%q", result.Confidence, result.MetadataWarning)
+	}
+	if result.Memory.HostResidentBytes != 0 || strings.Contains(result.Offload.Reason, "GGUF tensor layout") {
+		t.Fatalf("a mismatched layout must not be used for sizing: memory=%+v reason=%q", result.Memory, result.Offload.Reason)
+	}
+	legacy := AnalyzeWithCapabilities(model, path, dualRTX4060Ti(), 131072, nil, moeCapabilities())
+	if legacy.Confidence != "medium" || legacy.MetadataWarning == "" {
+		t.Fatalf("legacy analysis must also drop the layout: confidence=%s warning=%q", legacy.Confidence, legacy.MetadataWarning)
+	}
+	metadata, err := ReadMetadata(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept := metadata.forWeights(qwen4ExpWeights); kept.Layout == nil || kept.LayoutWarning != "" {
+		t.Fatalf("a matching layout is kept: %+v", kept)
+	}
+	if kept := metadata.forWeights(0); kept.Layout == nil {
+		t.Fatal("an unknown model size keeps the layout")
+	}
+}
