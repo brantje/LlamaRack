@@ -358,3 +358,40 @@ func TestEstimateMemoryCPUOnlyUsesCPUPlacement(t *testing.T) {
 		t.Fatalf("without a layout CPU-only RAM is weights, KV and overhead: %+v", dense)
 	}
 }
+
+// TestRecommendOffloadRequiresHostResidentRAM: the input embeddings of a layout
+// stay in system RAM in every GPU placement. A full offload whose VRAM fits must
+// not be reported as fitting when RAM cannot hold those embeddings.
+func TestRecommendOffloadRequiresHostResidentRAM(t *testing.T) {
+	gib := int64(1024 * 1024 * 1024)
+	memory := MemoryEstimate{
+		WeightsBytes: 10 * gib, HostResidentBytes: 6 * gib, KVCacheBytes: gib, RuntimeOverheadBytes: gib / 4,
+		FullOffloadVRAMBytes: 4*gib + gib + gib/4, CPUOnlyRAMBytes: 12 * gib,
+	}
+	metadata := Metadata{BlockCount: 40, Embedding: 4096, HeadCount: 32, KVHeadCount: 8}
+	gpu := []hardware.GPU{{ID: "CUDA0", FreeBytes: 8 * gib, TotalBytes: 8 * gib}}
+
+	fit, offload := recommendOffload(hardware.Snapshot{RAMAvailableBytes: 4 * gib, GPUs: gpu}, memory, metadata)
+	if fit || offload.Mode == "full" {
+		t.Fatalf("embeddings that do not fit in RAM must block every placement: fit=%v offload=%+v", fit, offload)
+	}
+	fit, offload = recommendOffload(hardware.Snapshot{RAMAvailableBytes: 32 * gib, GPUs: gpu}, memory, metadata)
+	if !fit || offload.Mode != "full" {
+		t.Fatalf("full offload with room for the embeddings: fit=%v offload=%+v", fit, offload)
+	}
+	// With little VRAM, only the 4 GiB of offloadable weights count toward the
+	// layer fraction; the embeddings stay in the CPU share.
+	small := []hardware.GPU{{ID: "CUDA0", FreeBytes: 3*gib + gib/4 + gib, TotalBytes: 8 * gib}}
+	fit, offload = recommendOffload(hardware.Snapshot{RAMAvailableBytes: 32 * gib, GPUs: small}, memory, metadata)
+	if !fit || offload.Mode != "partial" || offload.GPULayers != recommendedLayers(40, 0.5) {
+		t.Fatalf("partial offload of the offloadable weights: fit=%v offload=%+v", fit, offload)
+	}
+
+	moe := metadata
+	moe.ExpertCount = 64
+	moeMemory := memory
+	moeMemory.FullOffloadVRAMBytes = 64 * gib
+	if fit, offload := recommendMoEOffload(hardware.Snapshot{RAMAvailableBytes: 4 * gib, GPUs: gpu}, moeMemory, moe); fit {
+		t.Fatalf("expert offload must also keep the embeddings in RAM: %+v", offload)
+	}
+}

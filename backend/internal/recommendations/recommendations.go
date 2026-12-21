@@ -227,8 +227,11 @@ func recommendOffloadWithCapabilities(snapshot hardware.Snapshot, memory MemoryE
 	if len(snapshot.GPUs) == 0 {
 		return false, Offload{}
 	}
+	// Input embeddings stay in system RAM in every GPU placement, so every
+	// offload below needs them to fit there too.
 	placement, _ := scheduler.PlanPlacement(snapshot, scheduler.PlacementRequest{RequiredBytes: memory.FullOffloadVRAMBytes})
-	if placement.Fits {
+	hostFits := memory.HostResidentBytes <= 0 || fitsRAM(snapshot.RAMAvailableBytes, memory.HostResidentBytes)
+	if placement.Fits && hostFits {
 		mode := "full"
 		reason := "The full model, estimated KV cache and runtime headroom fit with the scheduler VRAM reserve."
 		if len(placement.Devices) > 1 {
@@ -264,11 +267,12 @@ func recommendOffloadWithCapabilities(snapshot hardware.Snapshot, memory MemoryE
 		return false, Offload{Mode: "cpu", Reason: moeFallbackPrefix + "Current GPU headroom is too small for useful offload and available system RAM is below the conservative estimate."}
 	}
 
+	offloadable := memory.WeightsBytes - memory.HostResidentBytes
 	fixedGPU := memory.KVCacheBytes + memory.RuntimeOverheadBytes
-	if best > fixedGPU {
-		fraction := math.Min(1, float64(best-fixedGPU)/float64(memory.WeightsBytes))
+	if best > fixedGPU && offloadable > 0 {
+		fraction := math.Min(1, float64(best-fixedGPU)/float64(offloadable))
 		if fraction > 0 {
-			offloadedWeights := int64(float64(memory.WeightsBytes) * fraction)
+			offloadedWeights := int64(float64(offloadable) * fraction)
 			cpuNeeded := memory.WeightsBytes - offloadedWeights
 			if fitsRAM(snapshot.RAMAvailableBytes, cpuNeeded) {
 				layers := recommendedLayers(metadata.BlockCount, fraction)
@@ -277,10 +281,10 @@ func recommendOffloadWithCapabilities(snapshot hardware.Snapshot, memory MemoryE
 		}
 	}
 
-	if best > memory.RuntimeOverheadBytes {
-		fraction := math.Min(1, float64(best-memory.RuntimeOverheadBytes)/float64(memory.WeightsBytes))
+	if best > memory.RuntimeOverheadBytes && offloadable > 0 {
+		fraction := math.Min(1, float64(best-memory.RuntimeOverheadBytes)/float64(offloadable))
 		if fraction > 0 {
-			offloadedWeights := int64(float64(memory.WeightsBytes) * fraction)
+			offloadedWeights := int64(float64(offloadable) * fraction)
 			cpuNeeded := memory.KVCacheBytes + (memory.WeightsBytes - offloadedWeights)
 			if fitsRAM(snapshot.RAMAvailableBytes, cpuNeeded) {
 				layers := recommendedLayers(metadata.BlockCount, fraction)
@@ -346,9 +350,9 @@ func planMoEOffload(snapshot hardware.Snapshot, memory MemoryEstimate, metadata 
 	}
 	tensorSplit := moeTensorSplit(weights)
 	demand := func(blocks int64, kvOnGPU bool) (gpuNeeded, hostNeeded int64) {
-		gpuWeights, hostWeights := scheduler.MoEWeightDistribution(memory.WeightsBytes, metadata.BlockCount, blocks, metadata.ExpertCount)
+		gpuWeights, hostWeights := scheduler.MoEWeightDistribution(memory.WeightsBytes-memory.HostResidentBytes, metadata.BlockCount, blocks, metadata.ExpertCount)
 		gpuNeeded = gpuWeights + memory.RuntimeOverheadBytes
-		hostNeeded = hostWeights
+		hostNeeded = hostWeights + memory.HostResidentBytes
 		if kvOnGPU {
 			gpuNeeded += memory.KVCacheBytes
 		} else {
