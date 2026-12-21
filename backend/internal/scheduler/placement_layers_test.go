@@ -222,3 +222,25 @@ func TestPlanRuntimeUsesLayoutForMinimalExpertOffload(t *testing.T) {
 		t.Fatalf("lease must reserve the per-device layer demand: %+v vs %+v", lease.GPUs, plan.Placement.DeviceDemand)
 	}
 }
+
+// TestPlanManualLayerPlacementReconsidersEarlierBoundaries puts a small GPU
+// between two larger ones in manual device order. The proportional pass leaves
+// the middle GPU empty and a one-pass greedy fill gives the first GPU three
+// layers, so the 1200 MiB layer lands on the 600 MiB GPU and the plan is
+// refused, although 2,1,2 fits.
+func TestPlanManualLayerPlacementReconsidersEarlierBoundaries(t *testing.T) {
+	snapshot := hardware.Snapshot{GPUs: []hardware.GPU{gpuWithUsable("A", 2000), gpuWithUsable("B", 600), gpuWithUsable("C", 1600)}}
+	request := layerRequest(mibLayers(400, 200, 200, 1200, 100), 0)
+	request.Mode, request.Devices = "manual", []string{"A", "B", "C"}
+	placement, err := PlanPlacement(snapshot, request)
+	if err != nil || !placement.Fits || placement.TensorSplit != "2,1,2" {
+		t.Fatalf("placement=%+v err=%v", placement, err)
+	}
+	want := []GPUResourceDemand{{DeviceID: "A", Bytes: 856 * testMiB}, {DeviceID: "B", Bytes: 456 * testMiB}, {DeviceID: "C", Bytes: 1556 * testMiB}}
+	if !reflect.DeepEqual(placement.DeviceDemand, want) {
+		t.Fatalf("device demand=%+v", placement.DeviceDemand)
+	}
+	if counts := searchLayerPartition(mibLayers(400, 1200), []int64{1000 * testMiB, 1000 * testMiB}, 0); counts != nil {
+		t.Fatalf("a layer larger than its device cannot fit: %v", counts)
+	}
+}

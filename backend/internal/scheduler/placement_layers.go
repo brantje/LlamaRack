@@ -117,10 +117,10 @@ func planManualLayerPlacement(byID map[string]hardware.GPU, request PlacementReq
 	return placement, nil
 }
 
-// partitionLayers splits layers into contiguous runs, one per device. It first
-// tries a split proportional to device capacity and falls back to filling each
-// device in order, which finds a fitting split whenever one exists. Every device
-// receives at least one layer.
+// partitionLayers splits layers into contiguous runs, one per device in the
+// given order. It first tries a split proportional to device capacity and
+// otherwise searches every contiguous split, so it finds a fitting split
+// whenever one exists. Every device receives at least one layer.
 func partitionLayers(layers []LayerDemand, capacities []int64, fixed int64) ([]int, []int64, bool) {
 	devices := len(capacities)
 	if devices == 0 || len(layers) < devices {
@@ -132,27 +132,71 @@ func partitionLayers(layers []LayerDemand, capacities []int64, fixed int64) ([]i
 			return counts, demand, true
 		}
 	}
-	counts := make([]int, devices)
-	start := 0
-	for device := 0; device < devices-1; device++ {
+	counts := searchLayerPartition(layers, capacities, fixed)
+	if counts == nil {
+		return nil, nil, false
+	}
+	return counts, layerDemandsByCount(layers, counts, fixed), true
+}
+
+// searchLayerPartition finds contiguous layer counts, at least one per device
+// in order, whose demand fits each device. reach[d][j] records that devices
+// before d can hold the first j layers; from[d][j] is where device d-1 started.
+// It returns nil when no split fits.
+func searchLayerPartition(layers []LayerDemand, capacities []int64, fixed int64) []int {
+	total, devices := len(layers), len(capacities)
+	bytes := make([]int64, total+1)
+	overhead := make([]int64, total+1)
+	for i, layer := range layers {
+		bytes[i+1] = bytes[i] + layer.Bytes
+		overhead[i+1] = overhead[i] + layer.OverheadBytes
+	}
+	rangeDemand := func(start, end int, deviceFixed int64) int64 {
+		rangeOverhead := overhead[end] - overhead[start]
+		if rangeOverhead < minRuntimeOverheadMiB {
+			rangeOverhead = minRuntimeOverheadMiB
+		}
+		return bytes[end] - bytes[start] + rangeOverhead + deviceFixed
+	}
+	reach := make([][]bool, devices+1)
+	from := make([][]int, devices+1)
+	for d := range reach {
+		reach[d] = make([]bool, total+1)
+		from[d] = make([]int, total+1)
+	}
+	reach[0][0] = true
+	for d := 0; d < devices; d++ {
 		deviceFixed := int64(0)
-		if device == 0 {
+		if d == 0 {
 			deviceFixed = fixed
 		}
-		end := start
-		limit := len(layers) - (devices - 1 - device)
-		for end < limit && layerRangeDemand(layers[start:end+1], deviceFixed) <= capacities[device] {
-			end++
+		// Leave at least one layer for every later device.
+		last := total - (devices - 1 - d)
+		for start := d; start < last; start++ {
+			if !reach[d][start] {
+				continue
+			}
+			for end := start + 1; end <= last; end++ {
+				if rangeDemand(start, end, deviceFixed) > capacities[d] {
+					break
+				}
+				if !reach[d+1][end] {
+					reach[d+1][end], from[d+1][end] = true, start
+				}
+			}
 		}
-		if end == start {
-			return nil, nil, false
-		}
-		counts[device] = end - start
-		start = end
 	}
-	counts[devices-1] = len(layers) - start
-	demand := layerDemandsByCount(layers, counts, fixed)
-	return counts, demand, fitsCapacities(demand, capacities)
+	if !reach[devices][total] {
+		return nil
+	}
+	counts := make([]int, devices)
+	end := total
+	for d := devices; d > 0; d-- {
+		start := from[d][end]
+		counts[d-1] = end - start
+		end = start
+	}
+	return counts
 }
 
 // proportionalLayerCounts places each layer on the device whose share of the
