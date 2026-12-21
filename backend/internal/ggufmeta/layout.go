@@ -491,7 +491,11 @@ func buildLayout(primary layoutShard, shards []layoutShard) (*Layout, error) {
 		markSlidingWindow(layout, architecture, primary.swaPattern)
 	}
 	layout.IndexerKeyLength = exactInt(primary.scalars, prefix+"attention.indexer.key_length")
-	layout.RecurrentStateBytes = recurrentStateBytes(primary.scalars, prefix)
+	recurrent, err := recurrentStateBytes(primary.scalars, prefix)
+	if err != nil {
+		return nil, err
+	}
+	layout.RecurrentStateBytes = recurrent
 	return layout, nil
 }
 
@@ -573,20 +577,51 @@ func markSlidingWindow(layout *Layout, architecture string, pattern []bool) {
 	}
 }
 
-func recurrentStateBytes(scalars map[string]string, prefix string) int64 {
+// recurrentStateBytes is the per-sequence recurrent state of one layer. Missing
+// or out-of-range dimensions mean the model has no recurrent state; dimensions
+// whose combined size overflows int64 reject the layout.
+func recurrentStateBytes(scalars map[string]string, prefix string) (int64, error) {
 	conv := exactInt(scalars, prefix+"ssm.conv_kernel")
 	inner := exactInt(scalars, prefix+"ssm.inner_size")
 	state := exactInt(scalars, prefix+"ssm.state_size")
 	groups := exactInt(scalars, prefix+"ssm.group_count")
 	const limit = int64(1) << 24
 	if inner <= 0 || state <= 0 || inner > limit || state > limit || conv < 0 || conv > limit || groups < 0 || groups > limit {
-		return 0
+		return 0, nil
 	}
+	checked := checkedInt64{}
 	convState := int64(0)
 	if conv > 0 {
-		convState = (conv - 1) * (inner + 2*groups*state)
+		convState = checked.mul(conv-1, checked.add(inner, checked.mul(2, checked.mul(groups, state))))
 	}
-	return (convState + state*inner) * recurrentStateElement
+	total := checked.mul(checked.add(convState, checked.mul(state, inner)), recurrentStateElement)
+	if checked.overflow {
+		return 0, fmt.Errorf("recurrent state size overflows (conv_kernel %d, inner_size %d, state_size %d, group_count %d)", conv, inner, state, groups)
+	}
+	return total, nil
+}
+
+// checkedInt64 multiplies and adds non-negative values, recording overflow
+// instead of wrapping.
+type checkedInt64 struct{ overflow bool }
+
+func (c *checkedInt64) mul(a, b int64) int64 {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	if a > math.MaxInt64/b {
+		c.overflow = true
+		return 0
+	}
+	return a * b
+}
+
+func (c *checkedInt64) add(a, b int64) int64 {
+	if a > math.MaxInt64-b {
+		c.overflow = true
+		return 0
+	}
+	return a + b
 }
 
 type fileStamp struct {

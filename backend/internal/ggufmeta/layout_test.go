@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/binary"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -367,8 +368,8 @@ func TestReadLayoutRecurrentStateAndIndexer(t *testing.T) {
 		t.Fatalf("indexer key length=%d", layout.IndexerKeyLength)
 	}
 	scalars := map[string]string{"m.ssm.inner_size": "64", "m.ssm.state_size": "16"}
-	if got := recurrentStateBytes(scalars, "m."); got != 16*64*4 {
-		t.Fatalf("state without conv kernel=%d", got)
+	if got, err := recurrentStateBytes(scalars, "m."); err != nil || got != 16*64*4 {
+		t.Fatalf("state without conv kernel=%d err=%v", got, err)
 	}
 	for _, invalid := range []map[string]string{
 		{},
@@ -376,9 +377,32 @@ func TestReadLayoutRecurrentStateAndIndexer(t *testing.T) {
 		{"m.ssm.inner_size": "64", "m.ssm.state_size": "16", "m.ssm.conv_kernel": "-1"},
 		{"m.ssm.inner_size": "999999999", "m.ssm.state_size": "16"},
 	} {
-		if got := recurrentStateBytes(invalid, "m."); got != 0 {
-			t.Fatalf("invalid ssm metadata %v gave %d", invalid, got)
+		if got, err := recurrentStateBytes(invalid, "m."); err != nil || got != 0 {
+			t.Fatalf("invalid ssm metadata %v gave %d err=%v", invalid, got, err)
 		}
+	}
+}
+
+// TestReadLayoutRejectsOverflowingRecurrentState uses dimensions that each pass
+// the per-dimension limit but whose combined state size overflows int64, which
+// used to wrap to a negative cache size.
+func TestReadLayoutRejectsOverflowingRecurrentState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "model.gguf")
+	limit := uint32(1 << 24)
+	writeLayoutGGUF(t, path, []layoutKV{
+		{"general.architecture", "hybrid"}, {"hybrid.block_count", uint32(1)},
+		{"hybrid.ssm.conv_kernel", limit}, {"hybrid.ssm.inner_size", limit},
+		{"hybrid.ssm.state_size", limit}, {"hybrid.ssm.group_count", limit},
+	}, layoutTensors(layoutSpec{name: "blk.0.ssm_a", dims: []uint64{32}, typ: typeF32}))
+	if layout, err := ReadLayout(path); err == nil || !strings.Contains(err.Error(), "recurrent state size overflows") {
+		t.Fatalf("overflowing recurrent state must reject the layout: %+v err=%v", layout, err)
+	}
+	checked := checkedInt64{}
+	if got := checked.add(math.MaxInt64, 0); got != math.MaxInt64 || checked.overflow {
+		t.Fatalf("add without overflow=%d overflow=%v", got, checked.overflow)
+	}
+	if checked.add(math.MaxInt64, 1); !checked.overflow {
+		t.Fatal("add must report overflow")
 	}
 }
 
