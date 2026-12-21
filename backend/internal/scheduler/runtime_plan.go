@@ -332,13 +332,20 @@ func planDemandPlacement(base PlacementRequest, snapshot hardware.Snapshot, dema
 	if required == 0 {
 		return Placement{RequiredBytes: 0, Fits: true}, nil
 	}
+	return PlanPlacement(snapshot, DemandPlacementRequest(base, demand))
+}
+
+// DemandPlacementRequest fills base with a resource demand: its VRAM, host RAM,
+// splittable and fixed GPU bytes and, from a tensor layout, its per-layer GPU
+// demand, so placement checks whole layers against each device.
+func DemandPlacementRequest(base PlacementRequest, demand ResourceDemand) PlacementRequest {
 	request := base
-	request.RequiredBytes = required
+	request.RequiredBytes = demand.VRAMBytes()
 	request.HostRAMBytes = demand.HostRAMBytes
 	request.SplittableBytes = demand.GPUSplittableBytes
 	request.FixedBytes = demand.GPUFixedBytes
 	request.Layers = demand.GPULayers
-	return PlanPlacement(snapshot, request)
+	return request
 }
 
 func runtimeHostRAMFits(snapshot hardware.Snapshot, required int64) bool {
