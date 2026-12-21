@@ -123,7 +123,14 @@ type layoutShard struct {
 	dataStart   uint64
 	fileSize    int64
 	tensorCount uint64
+	// stamp is taken before the shard is parsed, so a shard replaced while it
+	// is being read leaves a stamp that no longer matches and is read again.
+	stamp fileStamp
 }
+
+// layoutShardParsed runs after each shard's tensor directory is parsed. Tests
+// use it to replace a shard mid-read.
+var layoutShardParsed = func(string) {}
 
 // ReadLayout reads the tensor layout of a GGUF model. For split models, path is
 // the first shard and every sibling shard is read too. Results are cached by the
@@ -150,12 +157,14 @@ func readLayoutUncached(path string) (*Layout, []fileStamp, error) {
 		return nil, nil, layoutError(err)
 	}
 	shards := []layoutShard{primary}
+	stamps := []fileStamp{primary.stamp}
 	for _, shardPath := range paths[1:] {
 		shard, err := readLayoutShardFile(shardPath)
 		if err != nil {
 			return nil, nil, layoutError(fmt.Errorf("%s: %w", filepath.Base(shardPath), err))
 		}
 		shards = append(shards, shard)
+		stamps = append(stamps, shard.stamp)
 	}
 	if want := exactInt(primary.scalars, "split.tensors.count"); want > 0 {
 		var got uint64
@@ -167,10 +176,6 @@ func readLayoutUncached(path string) (*Layout, []fileStamp, error) {
 		}
 	}
 	layout, err := buildLayout(primary, shards)
-	if err != nil {
-		return nil, nil, layoutError(err)
-	}
-	stamps, err := statShards(paths)
 	if err != nil {
 		return nil, nil, layoutError(err)
 	}
@@ -196,6 +201,8 @@ func readLayoutShardFile(path string) (layoutShard, error) {
 	if err != nil {
 		return layoutShard{}, err
 	}
+	shard.stamp = fileStamp{path: path, size: info.Size(), modTime: info.ModTime().UnixNano()}
+	layoutShardParsed(path)
 	pos, err := f.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return layoutShard{}, err
@@ -586,18 +593,6 @@ type fileStamp struct {
 	path    string
 	size    int64
 	modTime int64
-}
-
-func statShards(paths []string) ([]fileStamp, error) {
-	out := make([]fileStamp, 0, len(paths))
-	for _, path := range paths {
-		info, err := os.Stat(path)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, fileStamp{path: path, size: info.Size(), modTime: info.ModTime().UnixNano()})
-	}
-	return out, nil
 }
 
 type layoutCacheEntry struct {

@@ -442,6 +442,38 @@ func TestReadLayoutCachesUntilFilesChange(t *testing.T) {
 	}
 }
 
+// TestReadLayoutDoesNotCacheShardReplacedWhileReading replaces the shard after
+// its tensor directory is parsed. The cache entry must keep the stamp of the
+// file that was read, so the next call reads the replacement.
+func TestReadLayoutDoesNotCacheShardReplacedWhileReading(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "model.gguf")
+	write := func(blocks uint32) {
+		writeLayoutGGUF(t, path, []layoutKV{{"general.architecture", "testarch"}, {"testarch.block_count", blocks}},
+			layoutTensors(layoutSpec{name: "blk.0.attn_k.weight", dims: []uint64{32, 32}, typ: typeF16}))
+	}
+	write(1)
+	replaced := false
+	layoutShardParsed = func(string) {
+		if !replaced {
+			replaced = true
+			write(2)
+			later := time.Now().Add(time.Minute)
+			if err := os.Chtimes(path, later, later); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	t.Cleanup(func() { layoutShardParsed = func(string) {} })
+	first, err := ReadLayout(path)
+	if err != nil || len(first.Blocks) != 1 {
+		t.Fatalf("first read=%+v err=%v", first, err)
+	}
+	second, err := ReadLayout(path)
+	if err != nil || len(second.Blocks) != 2 {
+		t.Fatalf("a shard replaced during the read must be read again: %+v err=%v", second, err)
+	}
+}
+
 func TestLayoutCacheEvictsOldestEntries(t *testing.T) {
 	cache := &layoutCacheStore{entries: map[string]layoutCacheEntry{}}
 	layout := &Layout{}
