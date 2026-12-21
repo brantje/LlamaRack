@@ -335,3 +335,26 @@ func TestAnalyzeRuntimeDropsLayoutThatDoesNotMatchModel(t *testing.T) {
 		t.Fatal("an unknown model size keeps the layout")
 	}
 }
+
+// TestEstimateMemoryCPUOnlyUsesCPUPlacement checks that CPU-only RAM includes the
+// runtime overhead of a CPU placement, which covers every tensor. The GPU
+// placement's overhead leaves out the host-resident embeddings and understated
+// CPU-only RAM by about 1 GiB for this model.
+func TestEstimateMemoryCPUOnlyUsesCPUPlacement(t *testing.T) {
+	metadata, err := ReadMetadata(extractQwen4ExpFixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	memory := estimateMemory(qwen4ExpWeights, 32768, metadata)
+	runtime := runtimeMemory(qwen4ExpWeights, 0, 32768, metadata, nil)
+	if memory.CPUOnlyRAMBytes != runtime.CPUOnlyRAMBytes {
+		t.Fatalf("estimateMemory CPU-only=%d runtimeMemory CPU-only=%d", memory.CPUOnlyRAMBytes, runtime.CPUOnlyRAMBytes)
+	}
+	if overhead := memory.CPUOnlyRAMBytes - metadata.Layout.TensorBytes - memory.KVCacheBytes; overhead < metadata.Layout.TensorBytes/20 {
+		t.Fatalf("CPU-only overhead=%d, want at least 5%% of %d tensor bytes", overhead, metadata.Layout.TensorBytes)
+	}
+	dense := estimateMemory(8*1024*layoutMiB, 32768, speedMetadata())
+	if dense.CPUOnlyRAMBytes != dense.WeightsBytes+dense.KVCacheBytes+dense.RuntimeOverheadBytes {
+		t.Fatalf("without a layout CPU-only RAM is weights, KV and overhead: %+v", dense)
+	}
+}

@@ -200,11 +200,18 @@ func estimateMemory(weights, context int64, metadata Metadata) MemoryEstimate {
 		Context:      context,
 		Metadata:     metadata.SchedulerMetadata(),
 	})
-	total := demand.WeightsBytes + demand.KVCacheBytes + demand.RuntimeOverheadBytes
+	// CPU-only RAM comes from a CPU placement: its runtime overhead covers every
+	// tensor, not only the weights a GPU would hold.
+	cpu := scheduler.EstimateDemand(scheduler.DemandInput{
+		WeightsBytes: weights,
+		Context:      context,
+		Metadata:     metadata.SchedulerMetadata(),
+		Options:      map[string]string{"n-gpu-layers": "0"},
+	})
 	return MemoryEstimate{
 		WeightsBytes: demand.WeightsBytes, HostResidentBytes: demand.HostResidentBytes,
 		KVCacheBytes: demand.KVCacheBytes, RuntimeOverheadBytes: demand.RuntimeOverheadBytes,
-		CPUOnlyRAMBytes: total, FullOffloadVRAMBytes: demand.VRAMBytes(),
+		CPUOnlyRAMBytes: cpu.HostRAMBytes, FullOffloadVRAMBytes: demand.VRAMBytes(),
 	}
 }
 
