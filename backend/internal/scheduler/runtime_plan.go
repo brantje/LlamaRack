@@ -236,6 +236,11 @@ func planAutomaticMoE(req RuntimePlanRequest, base map[string]string, locks runt
 	return RuntimePlan{}, false, nil
 }
 
+// A metadata-supplied block count must not turn manual placement planning into
+// an unbounded scan while the reservation ledger lock is held. This is well
+// above the transformer depth of supported dense models.
+const maxManualScanBlocks int64 = 1024
+
 func planDensePartial(req RuntimePlanRequest, base map[string]string, moveKV bool) (RuntimePlan, bool, error) {
 	blocks := req.Demand.Metadata.BlockCount
 	key := gpuLayerOptionKey(req.Capabilities)
@@ -250,6 +255,9 @@ func planDensePartial(req RuntimePlanRequest, base map[string]string, moveKV boo
 	// rounding leaves a remainder on the last GPU, so a larger layer count
 	// can fit even when a smaller one does not. Scan this case exactly.
 	if strings.EqualFold(strings.TrimSpace(req.Placement.Mode), "manual") && len(req.Placement.Devices) > 1 {
+		if blocks > maxManualScanBlocks {
+			return RuntimePlan{}, false, nil
+		}
 		for layers := blocks; layers > 0; layers-- {
 			options[key] = strconv.FormatInt(layers, 10)
 			plan, err := evaluateRuntimeCandidate(req, options, true)

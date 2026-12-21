@@ -577,3 +577,43 @@ func TestPlanRuntimeManualThreeGPUZeroSplitRounding(t *testing.T) {
 		t.Fatalf("zero-split GPU must not receive rounded-up demand: %+v", plan.Placement.DeviceDemand)
 	}
 }
+
+// Malformed/untrusted GGUF block counts must not force a potentially billion-
+// iteration scan while AcquireRuntime holds the reservation ledger lock. The
+// supported upper boundary and the 65-block rounding regression still work.
+func TestPlanDensePartialBoundsManualMultiGPUScan(t *testing.T) {
+	const gib = int64(1024 * 1024 * 1024)
+	req := RuntimePlanRequest{
+		Snapshot: hardware.Snapshot{
+			RAMTotalBytes: 64 * gib,
+			RAMAvailableBytes: 48 * gib,
+			GPUs: []hardware.GPU{
+				{ID: "CUDA0", FreeBytes: 8 * gib},
+				{ID: "CUDA1", FreeBytes: 8 * gib},
+			},
+		},
+		Demand: DemandInput{
+			WeightsBytes: 2 * gib,
+			Metadata: KVMetadata{BlockCount: 1_000_000_000},
+		},
+		Placement: PlacementRequest{
+			Mode: "manual", Devices: []string{"CUDA0", "CUDA1"}, TensorSplit: "1,1",
+		},
+		Capabilities: RuntimeCapabilities{GPULayers: true, NoKVOffload: true},
+		AllowSystemSpillover: true,
+	}
+	for _, moveKV := range []bool{false, true} {
+		plan, ok, err := planDensePartial(req, nil, moveKV)
+		if err != nil || ok || plan.Fits {
+			t.Fatalf("oversized manual scan moveKV=%v: plan=%+v ok=%v err=%v", moveKV, plan, ok, err)
+		}
+	}
+	// The guard must reject only oversized metadata, not the boundary itself.
+	req.Demand.Metadata.BlockCount = maxManualScanBlocks
+	for _, moveKV := range []bool{false, true} {
+		plan, ok, err := planDensePartial(req, nil, moveKV)
+		if err != nil || !ok || !plan.Fits || plan.Options["n-gpu-layers"] != intString(maxManualScanBlocks) {
+			t.Fatalf("boundary manual scan moveKV=%v: plan=%+v ok=%v err=%v", moveKV, plan, ok, err)
+		}
+	}
+}
