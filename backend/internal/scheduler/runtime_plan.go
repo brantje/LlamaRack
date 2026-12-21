@@ -246,6 +246,22 @@ func planDensePartial(req RuntimePlanRequest, base map[string]string, moveKV boo
 	if moveKV {
 		options["no-kv-offload"] = "true"
 	}
+	// Manual multi-GPU placement can be non-monotone: per-device tensor-split
+	// rounding leaves a remainder on the last GPU, so a larger layer count
+	// can fit even when a smaller one does not. Scan this case exactly.
+	if strings.EqualFold(strings.TrimSpace(req.Placement.Mode), "manual") && len(req.Placement.Devices) > 1 {
+		for layers := blocks; layers > 0; layers-- {
+			options[key] = strconv.FormatInt(layers, 10)
+			plan, err := evaluateRuntimeCandidate(req, options, true)
+			if err != nil {
+				return RuntimePlan{}, false, err
+			}
+			if plan.Fits {
+				return plan, true, nil
+			}
+		}
+		return RuntimePlan{}, false, nil
+	}
 	lo, hi := int64(1), blocks
 	best := int64(0)
 	for lo <= hi {

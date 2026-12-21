@@ -459,21 +459,27 @@ func TestPlanDensePartialMatchesExhaustiveFeasibleSearch(t *testing.T) {
 		ramAvailable int64
 		GPUs         []hardware.GPU
 		placement    PlacementRequest
+		weightsBytes int64
 	}{
-		{"bounded-fit", 44544, 15032385536, []hardware.GPU{{ID: "CUDA0", FreeBytes: 12883906560}}, PlacementRequest{Mode: "auto"}},
-		{"lower-context", 34816, 15032385536, []hardware.GPU{{ID: "CUDA0", FreeBytes: 12883906560}}, PlacementRequest{Mode: "auto"}},
-		{"tight-host-ram", 44544, 8 * gib, []hardware.GPU{{ID: "CUDA0", FreeBytes: 12883906560}}, PlacementRequest{Mode: "auto"}},
-		{"unknown-host-ram", 44544, 0, []hardware.GPU{{ID: "CUDA0", FreeBytes: 12883906560}}, PlacementRequest{Mode: "auto"}},
-		{"tight-vram", 44544, 32 * gib, []hardware.GPU{{ID: "CUDA0", FreeBytes: 4 * gib}}, PlacementRequest{Mode: "auto"}},
-		{"ample-resources", 4096, 32 * gib, []hardware.GPU{{ID: "CUDA0", FreeBytes: 24 * gib}}, PlacementRequest{Mode: "auto"}},
-		{"multi-gpu-auto", 44544, 32 * gib, []hardware.GPU{{ID: "CUDA0", FreeBytes: 8 * gib}, {ID: "CUDA1", FreeBytes: 8 * gib}}, PlacementRequest{Mode: "auto"}},
-		{"manual-single", 44544, 15032385536, []hardware.GPU{{ID: "CUDA0", FreeBytes: 12883906560}, {ID: "CUDA1", FreeBytes: 24 * gib}}, PlacementRequest{Mode: "manual", Devices: []string{"CUDA0"}}},
-		{"manual-split", 44544, 32 * gib, []hardware.GPU{{ID: "CUDA0", FreeBytes: 8 * gib}, {ID: "CUDA1", FreeBytes: 8 * gib}}, PlacementRequest{Mode: "manual", Devices: []string{"CUDA0", "CUDA1"}, TensorSplit: "1,1"}},
+		{"bounded-fit", 44544, 15032385536, []hardware.GPU{{ID: "CUDA0", FreeBytes: 12883906560}}, PlacementRequest{Mode: "auto"}, 0},
+		{"lower-context", 34816, 15032385536, []hardware.GPU{{ID: "CUDA0", FreeBytes: 12883906560}}, PlacementRequest{Mode: "auto"}, 0},
+		{"tight-host-ram", 44544, 8 * gib, []hardware.GPU{{ID: "CUDA0", FreeBytes: 12883906560}}, PlacementRequest{Mode: "auto"}, 0},
+		{"unknown-host-ram", 44544, 0, []hardware.GPU{{ID: "CUDA0", FreeBytes: 12883906560}}, PlacementRequest{Mode: "auto"}, 0},
+		{"tight-vram", 44544, 32 * gib, []hardware.GPU{{ID: "CUDA0", FreeBytes: 4 * gib}}, PlacementRequest{Mode: "auto"}, 0},
+		{"ample-resources", 4096, 32 * gib, []hardware.GPU{{ID: "CUDA0", FreeBytes: 24 * gib}}, PlacementRequest{Mode: "auto"}, 0},
+		{"multi-gpu-auto", 44544, 32 * gib, []hardware.GPU{{ID: "CUDA0", FreeBytes: 8 * gib}, {ID: "CUDA1", FreeBytes: 8 * gib}}, PlacementRequest{Mode: "auto"}, 0},
+		{"manual-single", 44544, 15032385536, []hardware.GPU{{ID: "CUDA0", FreeBytes: 12883906560}, {ID: "CUDA1", FreeBytes: 24 * gib}}, PlacementRequest{Mode: "manual", Devices: []string{"CUDA0"}}, 0},
+		{"manual-split", 44544, 32 * gib, []hardware.GPU{{ID: "CUDA0", FreeBytes: 8 * gib}, {ID: "CUDA1", FreeBytes: 8 * gib}}, PlacementRequest{Mode: "manual", Devices: []string{"CUDA0", "CUDA1"}, TensorSplit: "1,1"}, 0},
+		{"manual-split-three-zero", 4096, 32 * gib, []hardware.GPU{{ID: "CUDA0", FreeBytes: 8 * gib}, {ID: "CUDA1", FreeBytes: 8 * gib}, {ID: "CUDA2", FreeBytes: defaultVRAMReserveBytes}}, PlacementRequest{Mode: "manual", Devices: []string{"CUDA0", "CUDA1", "CUDA2"}, TensorSplit: "1,1,0"}, 65 * (16 * 1024 * 1024 + 1)},
 	}
 	for _, tc := range scenarios {
 		for _, moveKV := range []bool{false, true} {
 			req := denseHybridRegressionRequest()
 			req.Demand.Context = tc.context
+			if tc.weightsBytes > 0 {
+				req.Demand.WeightsBytes = tc.weightsBytes
+				req.Demand.CompanionBytes = 0
+			}
 			req.Snapshot.GPUs = tc.GPUs
 			req.Snapshot.RAMAvailableBytes = tc.ramAvailable
 			req.Placement = tc.placement
@@ -515,5 +521,59 @@ func TestPlanDensePartialMatchesExhaustiveFeasibleSearch(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A zero-weight final tensor-split GPU still receives the integer rounding
+// remainder. Odd GPU-weight demands fail on that device, but even larger
+// demands can fit: ordinary binary search would miss layer 64 after failing 33.
+func TestPlanRuntimeManualThreeGPUZeroSplitRounding(t *testing.T) {
+	const gib = int64(1024 * 1024 * 1024)
+	req := RuntimePlanRequest{
+		Snapshot: hardware.Snapshot{
+			RAMTotalBytes: 16 * gib,
+			GPUs: []hardware.GPU{
+				{ID: "CUDA0", FreeBytes: 8 * gib},
+				{ID: "CUDA1", FreeBytes: 8 * gib},
+				{ID: "CUDA2", FreeBytes: defaultVRAMReserveBytes},
+			},
+		},
+		Demand: DemandInput{
+			WeightsBytes: 65 * (16*1024*1024 + 1),
+			Metadata: KVMetadata{BlockCount: 65},
+		},
+		Placement: PlacementRequest{
+			Mode: "manual", Devices: []string{"CUDA0", "CUDA1", "CUDA2"}, TensorSplit: "1,1,0",
+		},
+		Capabilities: RuntimeCapabilities{GPULayers: true},
+		AllowSystemSpillover: true,
+	}
+	fit64 := demandFor(req.Demand, map[string]string{"n-gpu-layers": "64"})
+	req.Snapshot.RAMAvailableBytes = defaultRAMReserveBytes + fit64.HostRAMBytes
+	for _, tc := range []struct{ layers int64; gpuFits, ramFits bool }{
+		{33, false, false},
+		{63, false, false},
+		{64, true, true},
+		{65, false, true},
+	} {
+		options := map[string]string{"n-gpu-layers": intString(tc.layers)}
+		demand := demandFor(req.Demand, options)
+		placement, err := planDemandPlacement(req.Placement, req.Snapshot, demand)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if placement.Fits != tc.gpuFits || runtimeHostRAMFits(req.Snapshot, demand.HostRAMBytes) != tc.ramFits {
+			t.Fatalf("layers=%d: GPU fits=%v, RAM fits=%v; demand=%+v", tc.layers, placement.Fits, runtimeHostRAMFits(req.Snapshot, demand.HostRAMBytes), demand)
+		}
+	}
+	plan, err := PlanRuntime(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.Fits || plan.Mode != "partial" || !plan.RequiresSpillover || plan.Options["n-gpu-layers"] != "64" {
+		t.Fatalf("expected feasible 64-layer manual partial placement: %+v", plan)
+	}
+	if len(plan.Placement.DeviceDemand) != 3 || plan.Placement.DeviceDemand[2].Bytes != 0 {
+		t.Fatalf("zero-split GPU must not receive rounded-up demand: %+v", plan.Placement.DeviceDemand)
 	}
 }
