@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/brantje/llamarack/backend/internal/ggufmeta"
+	"github.com/brantje/llamarack/backend/internal/hardware"
 )
 
 const testMiB = int64(1024 * 1024)
@@ -253,5 +254,38 @@ func TestLayoutMatchesWeights(t *testing.T) {
 		if got := LayoutMatchesWeights(tc.layout, tc.weights); got != tc.want {
 			t.Errorf("%s: got %v want %v", name, got, tc.want)
 		}
+	}
+}
+
+// TestEstimateLayoutDemandRowSplitUsesPooledVRAM: with split-mode=row llama.cpp
+// splits every weight matrix across the GPUs, so a layer larger than one GPU
+// still runs. Whole-layer demand must not be produced for row splits.
+func TestEstimateLayoutDemandRowSplitUsesPooledVRAM(t *testing.T) {
+	layer := layoutDemand(nil)
+	row := layoutDemand(map[string]string{"--split-mode": " ROW "})
+	if len(row.GPULayers) != 0 || len(layer.GPULayers) == 0 {
+		t.Fatalf("row split must not produce layer demand: row=%d layer=%d", len(row.GPULayers), len(layer.GPULayers))
+	}
+	if row.VRAMBytes() != layer.VRAMBytes() || row.KVCacheBytes != layer.KVCacheBytes {
+		t.Fatalf("row split changes placement, not totals: row=%+v layer=%+v", row, layer)
+	}
+	if want := row.KVCacheBytes + row.RuntimeOverheadBytes; row.GPUFixedBytes != want {
+		t.Fatalf("row split keeps KV and overhead on the main GPU: fixed=%d want %d", row.GPUFixedBytes, want)
+	}
+
+	// Two GPUs with 1500 MiB usable each and a 1800 MiB layer: a layer split
+	// cannot place it, a row split fits pooled VRAM.
+	big := &ggufmeta.Layout{TensorBytes: 2200 * testMiB, Blocks: []ggufmeta.BlockLayout{{DenseBytes: 1800 * testMiB}, {DenseBytes: 400 * testMiB}}}
+	demand := func(options map[string]string) ResourceDemand {
+		return EstimateDemand(DemandInput{WeightsBytes: 2200 * testMiB, Metadata: KVMetadata{BlockCount: 2, Layout: big}, Options: options})
+	}
+	snapshot := hardware.Snapshot{GPUs: []hardware.GPU{gpuWithUsable("CUDA0", 1500), gpuWithUsable("CUDA1", 1500)}}
+	layerPlacement, err := PlanPlacement(snapshot, DemandPlacementRequest(PlacementRequest{}, demand(nil)))
+	if err != nil || layerPlacement.Fits {
+		t.Fatalf("a layer split cannot place an 1800 MiB layer on 1500 MiB GPUs: %+v err=%v", layerPlacement, err)
+	}
+	rowPlacement, err := PlanPlacement(snapshot, DemandPlacementRequest(PlacementRequest{}, demand(map[string]string{"split-mode": "row"})))
+	if err != nil || !rowPlacement.Fits || len(rowPlacement.Devices) != 2 {
+		t.Fatalf("a row split fits pooled VRAM: %+v err=%v", rowPlacement, err)
 	}
 }

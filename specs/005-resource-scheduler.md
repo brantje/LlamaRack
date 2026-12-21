@@ -124,7 +124,8 @@ When the tensor directory is readable and its total matches the artifact size, d
 - unset `parallel` is sized as llama.cpp's default of 4 slots;
 - GPU runtime overhead is 5% of the GPU-resident weights, at least 256 MiB per GPU;
 - `n-gpu-layers` and `n-cpu-moe` move whole blocks, and their routed experts, to system RAM in llama.cpp's order;
-- multi-GPU tensor splits are layer counts sized from per-layer bytes, so each device gets whole layers that fit its usable VRAM.
+- multi-GPU tensor splits are layer counts sized from per-layer bytes, so each device gets whole layers that fit its usable VRAM;
+- with `split-mode=row` llama.cpp splits every weight matrix across the GPUs by rows and keeps the KV cache on the main GPU, so placement checks pooled usable VRAM instead of whole layers.
 
 If the tensor directory is unreadable or does not match the artifact, estimation falls back to metadata and file size with a visible warning and lower recommendation confidence.
 

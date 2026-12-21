@@ -83,7 +83,7 @@ func estimateLayoutDemand(in DemandInput, layout *ggufmeta.Layout) ResourceDeman
 		swaFull:    optionEnabled(in.Options, "swa-full"),
 	}
 
-	var host, cacheTotal, unitOverhead int64
+	var host, cacheTotal, gpuCache, unitOverhead int64
 	units := make([]LayerDemand, 0, offloaded)
 	for index, block := range layout.Blocks {
 		layer := int64(index)
@@ -102,6 +102,7 @@ func estimateLayoutDemand(in DemandInput, layout *ggufmeta.Layout) ResourceDeman
 		unit := LayerDemand{Bytes: layerWeights, OverheadBytes: runtimeOverheadFor(layerWeights)}
 		if kvGPU {
 			unit.Bytes += layerCache
+			gpuCache += layerCache
 		} else {
 			host += layerCache
 		}
@@ -142,9 +143,17 @@ func estimateLayoutDemand(in DemandInput, layout *ggufmeta.Layout) ResourceDeman
 	}
 	demand.RuntimeOverheadBytes = overhead
 	demand.HostRAMBytes = host
-	demand.GPUSplittableBytes = layerBytes + overhead
-	demand.GPUFixedBytes = companion
-	demand.GPULayers = units
+	if strings.EqualFold(strings.TrimSpace(optionValue(in.Options, "split-mode")), "row") {
+		// A row split divides every weight matrix across the GPUs by rows and
+		// keeps the KV cache and other buffers on the main GPU, so no layer has
+		// to fit a single device and placement checks pooled VRAM instead.
+		demand.GPUSplittableBytes = layerBytes - gpuCache
+		demand.GPUFixedBytes = companion + gpuCache + overhead
+	} else {
+		demand.GPUSplittableBytes = layerBytes + overhead
+		demand.GPUFixedBytes = companion
+		demand.GPULayers = units
+	}
 	if vram := demand.GPUSplittableBytes + demand.GPUFixedBytes; vram > 0 {
 		demand.GPU = []GPUResourceDemand{{Bytes: vram}}
 	}
